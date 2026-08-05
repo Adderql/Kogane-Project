@@ -247,3 +247,4 @@ bring-your-own-key setup wizard.
 ## License
 
 MIT
+https://github.com/user-attachments/assets/00bab539-4561-48f8-9303-d60eb58bbdca
