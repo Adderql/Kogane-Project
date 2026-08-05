@@ -2,11 +2,12 @@
 
 A desktop AI assistant for Windows that refuses to lie about what it did.
 
+https://github.com/user-attachments/assets/00bab539-4561-48f8-9303-d60eb58bbdca
+
 Summoned with `Ctrl+Space`. Launches apps, reads your screen, answers from live
 web sources with citations, sets reminders, drafts email, and writes documents.
 It verifies every action actually happened before reporting success.
 
-![demo](assets/demo.gif)
 
 ---
 
@@ -247,4 +248,4 @@ bring-your-own-key setup wizard.
 ## License
 
 MIT
-https://github.com/user-attachments/assets/00bab539-4561-48f8-9303-d60eb58bbdca
+
