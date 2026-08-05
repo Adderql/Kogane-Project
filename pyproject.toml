@@ -1,0 +1,30 @@
+[tool.vulture]
+# Static "unused code" finder. Its output is a QUESTION, not an
+# instruction — see CLAUDE.md / the refactor baseline doc for why:
+# tool_* functions are looked up by name from a schema registry, Qt
+# slots are connected via signals, and Qt overrides are called by the
+# framework itself, so all three read as "unused" to vulture even
+# though deleting them breaks the app silently.
+min_confidence = 80
+paths = ["kogane.py"]
+exclude = ["kogane_animation.py"]
+ignore_decorators = ["@pyqtSlot", "@property"]
+ignore_names = [
+    "tool_*",           # looked up by name from the tool schema registry
+    "paintEvent", "closeEvent", "eventFilter", "keyPressEvent",
+    "resizeEvent", "enterEvent", "leaveEvent", "mousePressEvent",
+    "mouseMoveEvent", "mouseReleaseEvent", "wheelEvent",
+    "focusInEvent", "focusOutEvent", "dragEnterEvent", "dropEvent",
+    "showEvent", "hideEvent",
+]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+
+[tool.ruff.lint]
+# F401 unused imports, F811 redefined-unused, F841 unused locals, ARG
+# unused function args, ERA commented-out code (60 sessions of AI
+# fixes will have left plenty — each hit is a candidate for deletion,
+# not an automatic one: some are deliberately-kept reference snippets).
+select = ["F401", "F811", "F841", "ARG", "ERA"]

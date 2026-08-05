@@ -1,0 +1,9 @@
+# Dev-only tooling for the kogane.py refactor initiative (Measure ->
+# Consolidate -> Split -> Optimise). Not required to run the app.
+ruff==0.16.0
+vulture==2.16
+deadcode==2.4.1
+radon==6.0.1
+coverage==7.15.2
+py-spy==0.4.2
+pydeps==3.0.6

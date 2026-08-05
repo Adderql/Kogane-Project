@@ -1,0 +1,50 @@
+# secrets and local state
+.env
+*token.json
+kogane.db
+kogane_pos.json
+kogane_prefs.json
+kogane_history.json*
+.claude/
+.idea/
+
+# personal documents
+*.pdf
+*.docx
+~$*
+Career Site*
+David_Egbuna*
+
+# binaries and installers
+*.exe
+python-*.exe
+
+# font distribution (only the loaded weights are tracked)
+extras/
+web/
+InterVariable*.ttf
+Inter.ttf
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# scratch
+help.txt
+requirements
+grounding_eval_*.csv
+latency_log.csv
+Commits over time.*
+documents/
+events/
+kogane_backup.py
+vision_debug_last_capture.png
+kogane_base_gen.png
+ai.py
+capture.py
+config.py
+main.py
+selector.py
+test 1.py
