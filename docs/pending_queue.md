@@ -1,5 +1,24 @@
 # KOGANE — PENDING QUEUE (as of v9.84)
-## Nine prompts, in priority order. Run one per session.
+
+## Found in real use (Stage G) — takes priority
+
+Surfaced by actually using Kogane, not by re-reading old tickets. Newest
+first.
+
+1. ClarifyChoice picker widget + structural ambiguous-result trigger.
+2. Spotify match verification ("play lala with ckay" played BODY (danz);
+   needs field-scoped query, syllable normalisation, match verification).
+3. YouTube livestream + "latest" resolution (/live redirect, RSS
+   fallback, Data API only for unknown channels).
+4. M365 recent-file access via Office registry MRU, plus xlsx creation.
+5. Template-driven document/deck generation (docx/pdf/xlsx/pptx; local
+   templates only, no scraping; render-verify deferred).
+
+---
+
+## Planned (9 existing items)
+
+### Nine prompts, in priority order. Run one per session.
 
 Every prompt: report the PRE-CHECK before changing code, verify, commit,
 bump BUILD_TAG, and never let the test count drop.
