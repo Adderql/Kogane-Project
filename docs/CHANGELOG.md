@@ -4,6 +4,19 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
+- **v10.03** · `PENDING` · Housekeeping: pending_queue.md pruned of 7
+  items (1-6, 9) that had already shipped between v9.81 and v9.88 —
+  a prior audit found this, and the changelog gap that let them sit
+  in the queue unnoticed (they were never individually logged here)
+  is the same gap that caused v9.95's "COMPOUND PARTIAL-SUCCESS
+  REPORTING" to partially rediscover v9.87's already-shipped compound-
+  command fix. Each of the 7 backfilled below with its real landing
+  version and commit hash, recovered from this repo's full object
+  history (git log --all) even though none of them are ancestors of
+  the current squashed main tip. Items 7 and 8 (both VISION_PROMPT
+  wording, same file) merged into one surviving item instead of two
+  near-identical sessions. Queue header no longer names a stale
+  version — points at this changelog instead.
 - **v10.02** · `03b6057` · YouTube play-video ticket: new play_video(query)
   tool resolves a specific video via a Tavily search scoped to
   youtube.com (never the open web), opens it directly (autoplay), and
@@ -101,6 +114,63 @@ backfill session to catch up again.
   start_call); open_app's raw-launch last resort gated on `shutil.which()`
   instead of a token-shape guess, closing a false "Fortnite has been
   launched" claim and a ~103s doomed-launch latency hole.
+- **v9.88** · `19c3e0f` · TYPED FACTS + ABOUT ME RESOLUTION (backfilled —
+  pending_queue item 6): facts gain a `kind` column (identity/
+  preference/event/task/transient), classified on write with existing
+  rows backfilled; "what do you know about me"/"my details" resolves to
+  identity+preference only, identity first, never events/tasks/
+  transient state; dedupe-on-write updates a near-duplicate fact of the
+  same kind instead of adding a second; a past-dated event is excluded
+  from selection but kept and shown "(past)" in the full review; new
+  "what do you know about me" (grouped, numbered) and "forget fact <n>"
+  fastpaths — how a stray "Name: D" test artifact gets cleaned without
+  DB surgery.
+- **v9.87** · `952e577` · COMPOUND COMMANDS DROPPED BY SHORT-CIRCUIT,
+  tests + verify (backfilled — pending_queue item 5; the detection/
+  guard/cap code itself had already landed incidentally in v9.86's
+  commit). Confirmed and tested the short-circuit guard, the 4-call
+  compound cap, and the progress-honesty summary against the actual
+  reported bug ("open notepad and add my details" no longer drops the
+  second clause). Further hardened by v9.95/v9.96's clause re-entry and
+  rebuilt as verb-agnostic structural segmentation in v10.02.
+- **v9.86** · `53d5164` · BREVITY BY DEFAULT (backfilled — pending_queue
+  item 3): vision answers lead with the answer instead of describing
+  the capture, scene description only for a bare snip with nothing to
+  solve; length budgets by turn type enforced via max_tokens (250
+  simple/action/math — down from a flat 450; 2000 for escalated turns,
+  not the ticket's nominal 800, which live-truncated 3/6 real replies);
+  new filler-strip sanitizer removes opener scaffolding, trailing
+  closing offers, and a restated question from replies.
+- **v9.84** · `9fb1760` · THREE BUGS FROM ONE TURN — typo tolerance,
+  complaints, notes (backfilled — pending_queue item 1): a token absent
+  from COMMON_WORDS but difflib-close to one (cutoff 0.85, not the
+  ticket's 0.80 — that cutoff broke short real names fuzzy-matching a
+  common word) is a typo, not a grounding-entity candidate; a short
+  complaint/feedback message falls through to a normal reply instead of
+  grounding or site-search; a note request routes to create_document
+  instead of a blank open_app('notepad').
+- **v9.83** · `565c257` · PENDING-INTENT STATE + DETECTION EXCLUSIONS,
+  tests + verify (backfilled — pending_queue item 2; the pending-intent
+  generalization itself — reusing the v9.29 P4 clarify slot — predates
+  this commit and wasn't independently versioned). Closed out its owed
+  test coverage: identifier-like exclusions (email/URL/phone/path never
+  reads as a grounding entity), the compose_email contact-lookup round
+  trip, and the topic-change expiry predicate.
+- **v9.82** · `58d5b4b` · REVERSE IMAGE SEARCH FOR "WHO IS THIS"
+  (backfilled — pending_queue item 9): new identify_capture tool copies
+  the held capture to the clipboard and opens Google Lens instead of
+  ever asking vision to guess a face from appearance; triggers on "who
+  is this/he/she" etc. while a capture is held; a name reported back
+  afterward chains into the normal grounding pipeline for a sourced
+  answer.
+- **v9.81** · `9fa51d4` · VISION EMPTY-CONTENT CRASH (backfilled —
+  pending_queue item 4): root cause was gemini-3-flash-preview burning
+  its entire 400-token budget on invisible reasoning (a Groq-native
+  reasoning_effort kwarg that OpenRouter silently ignored instead of
+  rejecting); max_tokens raised to 1200 for vision and reasoning
+  suppressed via OpenRouter's real nested `reasoning: {effort: "none"}`
+  shape; None/empty content is now a failed attempt that advances the
+  fallback chain, never an AttributeError crash.
 - **v9.93** · `8ad3678` · Generalized decision gate (`_uncertainty_gate`,
   lifted from `set_reminder`'s own pattern) reused by `open_app`,
   `start_call`, and `compose_email`; a semantic resolver bridges a renamed/
