@@ -4,6 +4,34 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
+- **v10.04** · `63e66f7` · ClarifyChoice: a structural, type-level
+  ambiguous-result contract (ToolAmbiguous) distinct from the existing
+  text-tag CONFIRM/NEED_PARAM mechanism — a tool whose confidence rule
+  is unmet returns this real type, never a string; the round loop
+  isinstance()-checks for it the instant the tool call returns and arms
+  _pending_clarify_choice in code, before the model produces a single
+  token of reply, so it cannot author, suppress, or reword the candidate
+  list. New ClarifyChoice widget: numbered 2-5 option list with an
+  optional secondary line, keyboard-first (number keys/arrows/Enter/Esc)
+  via the existing _KeyboardFocusMixin, mouse click too, resolves by
+  signal with no modal loop; dismiss is a first-class outcome, never a
+  silent default to the top candidate; cancels cleanly on a new message,
+  Esc, or the panel hiding. The round loop does NOT abandon the turn on
+  ambiguity the way view_screen's _SNIP_SENTINEL does — it swaps in a
+  plain instruction string and continues normally, so a compound turn's
+  other segment still runs via the existing, untouched compound-clause
+  machinery, and the ambiguous call itself is never retried for having
+  been ambiguous. Reference wiring: open_app's own _resolve_app_index
+  tie-breaking (no budget, no "act on the top guess" — a genuine tie
+  ALWAYS shows the picker now); a resolved-alias cache check ahead of
+  that branch means a repeat of the identical ambiguous name resolves
+  instantly, written only by a real pick, never a guess or a dismiss.
+  play_music/play_video and the rest of the ambiguous-guessing tools are
+  explicitly out of scope this session (pending_queue.md item 1); a
+  second finding logged there too — the PRE-EXISTING confirm/clarify
+  text-tag mechanism has the same model-suppression gap this ticket
+  closed for ambiguous results, and send_email/delete_calendar_event are
+  its highest-stakes callers.
 - **v10.03** · `033b753` · Housekeeping: pending_queue.md pruned of 7
   items (1-6, 9) that had already shipped between v9.81 and v9.88 —
   a prior audit found this, and the changelog gap that let them sit
