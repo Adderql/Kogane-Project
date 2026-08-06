@@ -131,7 +131,7 @@ from kogane_animation import (
 )
 
 # ── CONFIG ────────────────────────────────────────────────────────────
-BUILD_TAG    = "v10.03 2026-08-06"
+BUILD_TAG    = "v10.04 2026-08-06"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 HOTKEY       = "ctrl+space"
 HOTKEY_SNIP  = "ctrl+shift+s"
@@ -2436,20 +2436,22 @@ def _launch_app_target(target: str, display_name: str) -> str | None:
         db_touch_app_mru(display_name)
     return result
 
-def tool_open_app(name: str, original_query: str = "") -> str:
+def tool_open_app(name: str, original_query: str = "") -> "str | ToolAmbiguous":
     """Resolution order: 1) existing alias map (exact) 2) app index
-    (exact, then substring/startswith — AMBIGUOUS routes through the
-    UNIVERSAL UNCERTAINTY CONTRACT gate: a picker for 2-5 hits, act on
-    the best one once the per-conversation question budget is spent)
-    3) SEMANTIC SECOND PASS on a total miss — bridges a query with no
+    (exact, then substring/startswith — a genuine tie with no confident
+    single winner, per _resolve_app_index's own tie-breaking, returns
+    ToolAmbiguous: a ClarifyChoice picker, never a silent guess) 3)
+    SEMANTIC SECOND PASS on a total miss — bridges a query with no
     string overlap at all to its real target ("fifa" -> "EA SPORTS FC
-    26", a rebrand string matching can never find), gated the same way,
-    with a learned-cache check first so a repeat query never re-asks
-    the model. original_query: set only when this call is RESUMING a
-    picker/clarify answer — `name` is then the exact resolved label the
-    player picked (or free text they typed instead), launched directly
-    with no re-resolution, and the cache is updated against the query
-    that originally failed."""
+    26", a rebrand string matching can never find), gated on the
+    UNIVERSAL UNCERTAINTY CONTRACT text-clarify budget (a different,
+    lower-confidence flavor of ambiguity — model-suggested candidates,
+    not exact inventory ties), with a learned-cache check first so a
+    repeat query never re-asks the model. original_query: set only when
+    this call is RESUMING a picker/clarify answer — `name` is then the
+    exact resolved label the player picked (or free text they typed
+    instead), launched directly with no re-resolution, and the cache is
+    updated against the query that originally failed."""
     if original_query:
         idx = _app_index_snapshot()
         if name in idx:
@@ -2467,26 +2469,29 @@ def tool_open_app(name: str, original_query: str = "") -> str:
 
     index_target, index_hits = _resolve_app_index(name)
     if index_target == "AMBIGUOUS":
-        candidates = [h.title() for h in index_hits[:5]]
-        decision, payload = _uncertainty_gate(
-            "open_app", "name", candidates,
-            f"Multiple apps match '{name}': {', '.join(candidates)}. Which one?",
-            {"original_query": name})
-        if decision == "ask":
-            return payload
-        # decision == "act": budget spent — act on the top match, with
-        # the assumption disclosed (never a silent pick among several).
-        chosen = payload
-        # index_hits carries the RAW (non-title-cased) index keys the
-        # candidates were built from — recover the matching one so the
-        # actual launch target resolves correctly.
-        raw_key = next((h for h in index_hits if h.title() == chosen), index_hits[0])
+        # CLARIFYCHOICE (structural, never a silent guess): a genuine tie
+        # per _resolve_app_index's own tie-breaking ALWAYS returns
+        # ToolAmbiguous — no budget, no fallback to "act on the top one".
+        # A repeat of the SAME ambiguous name is still a cache check
+        # first, same convention as the semantic-miss path below, so
+        # asking once (a REAL pick, never a guess — see
+        # _on_clarify_choice_selected) never asks again.
         idx = _app_index_snapshot()
-        result = _launch_app_target(idx[raw_key], raw_key)
-        if result is None:
-            return _app_not_found_message(name)
-        _arm_open_app_correction(name, raw_key)
-        return f"{_OK_PREFIX}Assuming you meant {raw_key} — " + result[len(_OK_PREFIX):]
+        cache_key = _normalize_app_key(name)
+        cached = db_get_resolved_alias("open_app", cache_key)
+        if cached is not None and cached in idx:
+            result = _launch_app_target(idx[cached], cached)
+            if result is not None:
+                print(f"[Kogane] open_app: ambiguous-name cache hit {name!r} -> "
+                      f"{cached!r} (no picker)", flush=True)
+                return result
+            # Stale cache entry (target no longer launches) — fall through
+            # to a fresh picker instead of a silent failure.
+        candidates = [{"label": h.title(), "secondary": idx.get(h, ""), "value": h}
+                      for h in sorted(index_hits)[:5]]
+        return ToolAmbiguous(
+            "open_app", "name", f"Multiple apps match '{name}':", candidates,
+            {"original_query": name})
 
     if index_target is not None:
         result = _launch_app_target(index_target, name)
@@ -9759,6 +9764,44 @@ def _uncertainty_gate(tool_name: str, param: str, candidates: list,
                                options=picker_options)
     return ("ask", marker)
 
+# ── CLARIFY CHOICE (structural ambiguous-RESULT picker) ─────────────────
+# Distinct from both _pending_confirm and _pending_clarify above: those
+# two work by embedding a bracket tag ([CONFIRM:...]/[NEED_PARAM:...]) in
+# the TOOL'S OWN RETURN STRING, trusting the model to relay that tag
+# verbatim into its own final reply — the GUI only renders the widget if
+# the tag survives into the model's text. That's a real gap (logged as
+# its own pending_queue item): a model paraphrase can silently drop the
+# tag, and the widget just never appears. ClarifyChoice closes that gap
+# by never routing through the model's text at all — a tool returns this
+# TYPE (not a string) the instant its own confidence rule is unmet, the
+# round loop isinstance()-checks for it right where the tool call
+# happens, and the GUI renders the picker off the plain _pending_
+# clarify_choice flag directly — never gated on anything the model wrote.
+class ToolAmbiguous:
+    """Returned INSTEAD OF a str by a tool whose confidence rule (defined
+    by the tool itself, in code — e.g. open_app's own _resolve_app_index
+    tie-breaking) is unmet: 2-5 real candidates, no confident single
+    winner. candidates: [{"label","secondary","value"}, ...] — value is
+    whatever the tool needs back to resume (e.g. the raw app-index key);
+    label/secondary are display-only. other_args: whatever else resuming
+    the tool call needs (e.g. the original typed query, for caching)."""
+    __slots__ = ("tool", "param", "prompt", "candidates", "other_args")
+
+    def __init__(self, tool: str, param: str, prompt: str, candidates: list,
+                 other_args: dict):
+        self.tool = tool
+        self.param = param
+        self.prompt = prompt
+        self.candidates = candidates
+        self.other_args = dict(other_args)
+
+# Single-slot pending state, same convention as _pending_confirm/
+# _pending_clarify — armed the instant a ToolAmbiguous surfaces in the
+# round loop, cleared on resolve, dismiss, a new message being sent, or
+# the panel being hidden (never left armed for an unrelated later
+# message to stumble into).
+_pending_clarify_choice: dict | None = None  # {"tool","param","prompt","candidates","other_args","created_at"}
+
 # Buckets a "what time?" clarify chip (or a typed word matching one) maps
 # to — Morning/Afternoon/Tonight are literal, common-sense anchors; an
 # explicit clock expression ("7pm") is handled by the existing P2 parser.
@@ -10755,6 +10798,34 @@ interrupt, not merely hiding the UI."""
                                             assumption_out=assumptions_out, undo_out=undo_out,
                                             verify_out=verify_out, display_out=display_out,
                                             is_compound=_turn_is_compound)
+                    if isinstance(raw_result, ToolAmbiguous):
+                        # STRUCTURAL AMBIGUOUS-RESULT CONTRACT (ClarifyChoice):
+                        # armed here, in code, the instant the tool returns
+                        # it — never gated on anything the model says or
+                        # writes next (CLAUDE.md rule 11/14). The turn is
+                        # NOT aborted: a plain instruction string replaces
+                        # the raw result so the round loop continues
+                        # normally — a later segment in a compound turn
+                        # still gets its own round via the existing
+                        # machinery below, exactly as if this had been an
+                        # ordinary (if unfinished) tool result.
+                        global _pending_clarify_choice
+                        _pending_clarify_choice = {
+                            "tool": raw_result.tool, "param": raw_result.param,
+                            "prompt": raw_result.prompt,
+                            "candidates": raw_result.candidates,
+                            "other_args": raw_result.other_args,
+                            "created_at": datetime.now(),
+                        }
+                        print(f"[Kogane] structural ambiguous: {raw_result.tool}."
+                              f"{raw_result.param} ({len(raw_result.candidates)} "
+                              f"candidates) — picker armed, model never asked",
+                              flush=True)
+                        raw_result = (
+                            f"Multiple matches for the player to choose from are "
+                            f"now shown on screen as a picker. Do not guess, do "
+                            f"not ask which one, and do not call "
+                            f"{tc.function.name} again this turn.")
                     result = _strip_ok(raw_result)
                     executed[key] = raw_result
                     actions_log.append(f"{tc.function.name}: {result[:100]}")
@@ -12346,6 +12417,171 @@ class ClarifyPrompt(QWidget):
         chip_row.addStretch()
         lay.addLayout(chip_row)
 
+# ── CLARIFY CHOICE (structural ambiguous-result picker) ─────────────────
+class _ChoiceRow(QWidget):
+    """One numbered row inside ClarifyChoice: primary label + optional
+    secondary line (artist/channel/path/install location), mouse-
+    clickable, highlighted when it's the keyboard-selected row. Never
+    independently focusable — ClarifyChoice owns focus/keys for the
+    whole picker (same reasoning as ConfirmBar owning its own
+    keyPressEvent) so number keys/arrows/Enter/Esc all work from one
+    place regardless of which row is highlighted."""
+    clicked = pyqtSignal()
+
+    def __init__(self, index: int, label: str, secondary: str = "", parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setCursor(Qt.PointingHandCursor)
+        self._selected = False
+        row_h, self._radius = pill_metrics(FS_CHIP, pad_v=10)
+        self.setMinimumHeight(row_h if not secondary else row_h + 16)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 8, 14, 8)
+        lay.setSpacing(10)
+
+        num = QLabel(str(index + 1))
+        num.setFixedWidth(16)
+        num.setStyleSheet(
+            f"color: {P.text_muted}; background: transparent;"
+            f"font: 600 {FS_CHIP}px {_font_stack_medium()};"
+        )
+        lay.addWidget(num)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(1)
+        primary = QLabel(label)
+        primary.setStyleSheet(
+            f"color: {P.text}; background: transparent;"
+            f"font: {FS_CHIP}px {_font_stack_medium()};"
+        )
+        text_col.addWidget(primary)
+        if secondary:
+            sec = QLabel(secondary)
+            sec.setStyleSheet(
+                f"color: {P.text_muted}; background: transparent;"
+                f"font: {FS_SMALL}px {_font_stack()};"
+            )
+            text_col.addWidget(sec)
+        lay.addLayout(text_col)
+        lay.addStretch()
+
+    def set_selected(self, selected: bool):
+        if self._selected == selected:
+            return
+        self._selected = selected
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if self._selected:
+            p.setBrush(QColor(P.surface_hover))
+            p.setPen(QPen(QColor(P.accent), 1))
+        else:
+            p.setBrush(QColor(P.surface))
+            p.setPen(QPen(QColor(P.input_border), 1))
+        p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), self._radius, self._radius)
+        p.end()
+        super().paintEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+class ClarifyChoice(_KeyboardFocusMixin, QWidget):
+    """Structural ambiguous-result picker (ClarifyChoice ticket): 2-5
+    numbered options, each an optional primary+secondary line. Lives in
+    the transcript as a real widget — never printed text — and resolves
+    entirely by signal; the UI thread never blocks and there is no modal
+    event loop. Keyboard-first per PRODUCT.md: number keys select
+    IMMEDIATELY (no separate confirm step), arrows navigate, Enter
+    confirms the highlighted row, Esc dismisses; mouse click on a row
+    also selects immediately. Focus ring via the existing
+    _KeyboardFocusMixin, same as every other custom-painted control.
+
+    OPTIONS COME FROM THE CALLER'S CANDIDATE DATA ONLY: this widget takes
+    a plain list of {"label","secondary"} dicts and never invents,
+    reorders, or edits what it's given — the model has no channel into
+    this widget at all, by construction."""
+    chosen = pyqtSignal(int)      # index into the options list passed in
+    dismissed = pyqtSignal()
+
+    def __init__(self, prompt: str, options: list, parent=None):
+        super().__init__(parent)
+        assert 2 <= len(options) <= 5, "ClarifyChoice needs 2-5 options"
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self._rows = []
+        self._selected_index = 0
+        self._resolved = False
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(8)
+
+        q_label = QLabel(prompt)
+        q_label.setWordWrap(True)
+        q_label.setStyleSheet(
+            f"color: {P.text}; background: transparent;"
+            f"font: {FS_BODY}px {_font_stack_medium()};"
+        )
+        lay.addWidget(q_label)
+
+        for i, opt in enumerate(options):
+            row = _ChoiceRow(i, opt["label"], opt.get("secondary", ""))
+            row.clicked.connect(lambda checked=False, idx=i: self._resolve(idx))
+            lay.addWidget(row)
+            self._rows.append(row)
+        self._rows[0].set_selected(True)
+
+    def _resolve(self, index: int):
+        if self._resolved:
+            return
+        self._resolved = True
+        self.setEnabled(False)
+        self.chosen.emit(index)
+
+    def _dismiss(self):
+        if self._resolved:
+            return
+        self._resolved = True
+        self.setEnabled(False)
+        self.dismissed.emit()
+
+    def _move_selection(self, delta: int):
+        self._rows[self._selected_index].set_selected(False)
+        self._selected_index = (self._selected_index + delta) % len(self._rows)
+        self._rows[self._selected_index].set_selected(True)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key_Escape:
+            self._dismiss()
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            self._resolve(self._selected_index)
+            return
+        if key == Qt.Key_Down:
+            self._move_selection(1)
+            return
+        if key == Qt.Key_Up:
+            self._move_selection(-1)
+            return
+        if Qt.Key_1 <= key <= Qt.Key_5:
+            idx = key - Qt.Key_1
+            if idx < len(self._rows):
+                self._resolve(idx)
+            return
+        super().keyPressEvent(event)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        _paint_focus_ring(self, p, radius=10)
+        p.end()
+
 # ── UNDO TOAST (P2) ───────────────────────────────────────────────────
 class UndoToast(QWidget):
     """In-panel toast (never an OS notification) offering to reverse a
@@ -13226,6 +13462,7 @@ class KoganeWindow(QWidget):
         self._attachment: dict | None = None
         self._pending_reminder_change: dict | None = None  # {"rid","message"} awaiting a typed time (P2 Change flow)
         self._active_confirm_bar = None   # the currently-shown ConfirmBar, if any (P3)
+        self._active_clarify_choice = None  # the currently-shown ClarifyChoice, if any
         self._current_cancel_flag = None   # threading.Event for the in-flight turn, if cancellable (F0)
         self._last_dispatched_text = None   # the player's own last message, for Regenerate (F0)
 
@@ -13850,6 +14087,7 @@ class KoganeWindow(QWidget):
         if (self._panel_anim
                 and self._panel_anim.state() == QAbstractAnimation.Running):
             return
+        self._cancel_pending_clarify_choice("panel hidden")
         self._save_composer_draft()   # F1: Esc / hotkey toggle both route through here
         self._chat_open = False
 
@@ -13894,6 +14132,13 @@ class KoganeWindow(QWidget):
         # panel's own Escape navigation — cancelled outright, never left
         # silently armed for a LATER unrelated message to stumble into.
         global _pending_clarify
+        # Same priority for ClarifyChoice — covers the case where the
+        # composer, not the picker widget, still holds keyboard focus
+        # (the widget's OWN keyPressEvent handles Esc directly when it
+        # has focus; this is the fallback for when it doesn't).
+        if self._cancel_pending_clarify_choice("Esc"):
+            self._add_status("Cancelled.", persist=False)
+            return
         if _pending_clarify is not None:
             print(f"[Kogane] clarify cancelled (Esc): {_pending_clarify['tool']}."
                   f"{_pending_clarify['param']}", flush=True)
@@ -14089,13 +14334,14 @@ class KoganeWindow(QWidget):
     def _render_direct_tool_result(self, raw_result: str):
         """Same marker-popping + rendering _on_reply does for a model-
         driven reply, reused for a result that came from a DIRECT tool
-        call (a clarify chip/typed answer) — never round-tripped through
-        the model."""
+        call (a clarify chip/typed answer/ClarifyChoice pick) — never
+        round-tripped through the model."""
         text, tagged_paths = _pop_file_tags(raw_result)
         text, assumption_text = _pop_assume_tag(text)
         text, undo_ref = _pop_undo_tag(text)
         text, confirm_tool = _pop_confirm_tag(text)
         text, need_param = _pop_need_param_tag(text)
+        text, verify_infos = _pop_verify_tags(text)
         display = _strip_ok(text)
         self._add_message("ai", display)
         db_append("assistant", display)
@@ -14111,6 +14357,11 @@ class KoganeWindow(QWidget):
             self._add_confirm_bar(confirm_tool)
         if need_param and _pending_clarify is not None:
             self._add_clarify_prompt(need_param)
+        for _kind, _exe_hint, _label, _before, _install_dir, _exe_basename in verify_infos:
+            QTimer.singleShot(
+                0, lambda k=_kind, h=_exe_hint, l=_label, b=_before,
+                          d=_install_dir, x=_exe_basename:
+                    self._start_launch_verification(k, h, l, b, d, x))
 
     def _add_clarify_prompt(self, tool_name: str):
         pending = _pending_clarify
@@ -14142,6 +14393,82 @@ class KoganeWindow(QWidget):
     def _on_clarify_type_it(self, placeholder: str):
         self._input.setPlaceholderText(placeholder or "Ask anything…")
         self._input.setFocus()
+
+    # ── CLARIFY CHOICE (structural ambiguous-result picker) ──────────────
+    def _add_clarify_choice(self):
+        """Renders unconditionally off the plain _pending_clarify_choice
+        flag — never gated on anything popped from the model's own reply
+        text (that gap is what this mechanism exists to avoid; see
+        ToolAmbiguous's own note). Called every turn from _on_reply; a
+        no-op whenever the flag is None."""
+        pending = _pending_clarify_choice
+        if pending is None:
+            return
+        options = [{"label": c["label"], "secondary": c.get("secondary", "")}
+                   for c in pending["candidates"]]
+        picker = ClarifyChoice(pending["prompt"], options)
+        picker.chosen.connect(self._on_clarify_choice_selected)
+        picker.dismissed.connect(self._on_clarify_choice_dismissed)
+        self._add_row(picker, rest_gap=self._GAP_SPEAKER_CHANGE)
+        self._active_clarify_choice = picker
+        picker.setFocus()
+
+    def _cancel_pending_clarify_choice(self, reason: str) -> bool:
+        """Clears the pending picker (state + widget) without executing
+        anything. Returns True if there was actually something to cancel,
+        so callers only add their OWN status text once (Esc and the
+        widget's own dismiss signal can both reach here for the same
+        keypress; a duplicate cancel here is silently a no-op)."""
+        global _pending_clarify_choice
+        if _pending_clarify_choice is None:
+            return False
+        pending = _pending_clarify_choice
+        print(f"[Kogane] clarify choice cancelled ({reason}): "
+              f"{pending['tool']}.{pending['param']}", flush=True)
+        _pending_clarify_choice = None
+        if self._active_clarify_choice is not None:
+            self._active_clarify_choice.setEnabled(False)
+            self._active_clarify_choice = None
+        return True
+
+    def _on_clarify_choice_selected(self, index: int):
+        global _pending_clarify_choice
+        pending = _pending_clarify_choice
+        if pending is None:
+            return   # stale picker (already cancelled/resolved) — no-op
+        _pending_clarify_choice = None
+        self._active_clarify_choice = None
+        candidate = pending["candidates"][index]
+        print(f"[Kogane] clarify choice: {pending['tool']}.{pending['param']} = "
+              f"{candidate['label']!r}", flush=True)
+        if pending["tool"] == "open_app":
+            # RESUME: tool_open_app's own original_query branch launches
+            # the EXACT picked target and writes the resolved-alias cache
+            # — never a guess, so this is the ONLY place that cache gets
+            # written for an ambiguous name (dismiss/Esc never call the
+            # tool at all).
+            result = tool_open_app(
+                candidate["value"],
+                original_query=pending["other_args"].get("original_query", ""))
+        else:
+            result = f"Unknown clarify-choice tool: {pending['tool']}"
+        if isinstance(result, ToolAmbiguous):
+            # Extremely unlikely (the resumed call used an exact index
+            # key, not free text) but never crash on it — re-arm fresh
+            # rather than pass a non-string into the tag-popping path.
+            _pending_clarify_choice = {
+                "tool": result.tool, "param": result.param, "prompt": result.prompt,
+                "candidates": result.candidates, "other_args": result.other_args,
+                "created_at": datetime.now(),
+            }
+            self._add_clarify_choice()
+            return
+        self._render_direct_tool_result(result)
+
+    def _on_clarify_choice_dismissed(self):
+        cancelled = self._cancel_pending_clarify_choice("dismissed")
+        if cancelled:
+            self._add_status("No selection made — nothing opened.")
 
     # ── STOP / REGENERATE (F0) ───────────────────────────────────────────
     def _add_interrupted_meta(self, original_text: str | None):
@@ -14684,6 +15011,11 @@ class KoganeWindow(QWidget):
 
     def _dispatch(self, text: str):
         global _active_conv_id, _active_conv_summary, _pending_clarify, _rt_awaiting_identify_name
+        # A new message always cancels an unanswered ClarifyChoice picker
+        # cleanly (never a zombie widget, never silently treated as an
+        # answer to it — ClarifyChoice only resolves via click/keyboard on
+        # the widget itself, never free text).
+        self._cancel_pending_clarify_choice("new message sent")
         # P4: a typed answer to a just-asked clarify question — resolved
         # deterministically (same principle as the P2 Change flow below:
         # one specific expected answer needs no model round-trip).
@@ -15393,6 +15725,11 @@ class KoganeWindow(QWidget):
             self._add_confirm_bar(confirm_tool)
         if need_param and _pending_clarify is not None:
             self._add_clarify_prompt(need_param)
+        # UNCONDITIONAL — never gated on anything popped from `reply`: a
+        # ToolAmbiguous armed _pending_clarify_choice directly in the round
+        # loop, so the picker renders whenever that flag is set, regardless
+        # of what the model's own text said (see ToolAmbiguous's note).
+        self._add_clarify_choice()
         if was_interrupted:
             self._add_interrupted_meta(self._last_dispatched_text)
         self._log_turn_telemetry()
@@ -15777,6 +16114,16 @@ class KoganeWindow(QWidget):
                 idx = event.key() - Qt.Key_1
                 if idx < len(options):
                     self._on_clarify_option(_pending_clarify["tool"], options[idx])
+                    return True
+            # Same fallback for ClarifyChoice (1-5, 2-5 options only) —
+            # the widget itself owns number/arrow/Enter/Esc when it holds
+            # focus; this covers the composer still having focus instead.
+            if (_pending_clarify_choice is not None and not self._input.toPlainText().strip()
+                    and Qt.Key_1 <= event.key() <= Qt.Key_5):
+                candidates = _pending_clarify_choice.get("candidates") or []
+                idx = event.key() - Qt.Key_1
+                if idx < len(candidates):
+                    self._on_clarify_choice_selected(idx)
                     return True
         return super().eventFilter(obj, event)
 

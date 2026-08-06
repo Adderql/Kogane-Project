@@ -25,7 +25,9 @@ RESULTS = []  # (name, ok, detail)
 _EMIT_CALL_ALLOWLIST = {
     'self._add_status( f"Model missing: {\', \'.join(parts)} — update t',
     'self._add_status("Cancelled.") if self._active_confirm_bar is bar:',
+    'self._add_status("Cancelled.", persist=False) return if _pen',
     'self._add_status("Cancelled.", persist=False) return if self',
+    'self._add_status("No selection made — nothing opened.") # ── STOP / REGENER',
     'self._add_status("I can\'t reach a microphone.", persist=False) retur',
     'self._add_status("I didn\'t catch anything — try again?", persist=False)',
     'self._add_status("That reminder no longer exists.") return',
@@ -4017,19 +4019,13 @@ def test_is_launcher_brokered_target(kogane):
 def test_app_index_resolution(kogane):
     """Reproduces the Crunchyroll repro directly: a Store/PWA app with no
     plain .exe has to resolve through the background-built index, alias
-    map still wins when both exist, multiple substring hits return the
-    ambiguous-candidates contract instead of guessing, and a genuine miss
-    names its closest index neighbors instead of a bare 'not found'."""
+    map still wins when both exist, multiple substring hits return a
+    ToolAmbiguous (CLARIFYCHOICE ticket — never a string, never a guess),
+    and a genuine miss names its closest index neighbors instead of a
+    bare 'not found'."""
     failures = []
     orig_index = dict(kogane._app_index)
     orig_startfile = kogane.os.startfile
-    # UNCERTAINTY GATE ISOLATION: the ambiguous case below now arms a
-    # REAL _pending_clarify via _uncertainty_gate (previously a bare
-    # string with no state) — never cleaned up before this fix, it sat
-    # armed for the rest of the whole test-suite run and silently
-    # blocked grounding classification in unrelated LATER sections
-    # (caught live: test_identify_capture_chains_to_grounding started
-    # failing several sections downstream).
     orig_pending_clarify = kogane._pending_clarify
     orig_clarify_budget = dict(kogane._clarify_asks_by_conv)
     try:
@@ -4053,8 +4049,12 @@ def test_app_index_resolution(kogane):
 
         opened.clear()
         result3 = kogane.tool_open_app("c")
-        if "Multiple apps match" not in result3:
-            failures.append(f"ambiguous case should list candidates, got {result3!r}")
+        if not isinstance(result3, kogane.ToolAmbiguous):
+            failures.append(f"ambiguous case should return ToolAmbiguous, got "
+                             f"{type(result3).__name__}: {result3!r}")
+        elif len(result3.candidates) < 2:
+            failures.append(f"ambiguous case should list real candidates, "
+                             f"got {result3.candidates}")
         if opened:
             failures.append(f"ambiguous case must never launch anything, opened={opened}")
 
@@ -7695,6 +7695,7 @@ def test_stream_death_single_bubble(kogane):
             added_messages.append((role, text))
         def _add_file_card(self, path): pass
         def _log_turn_telemetry(self): pass
+        def _add_clarify_choice(self): pass
 
     h = _Harness()
     orig_db_path = kogane.DB_PATH
@@ -9070,6 +9071,254 @@ def test_missing_param_clarify(kogane):
         ("need-param-tag-parsing", test_need_param_tag_parsing(kogane)),
         ("resolve-time-bucket-or-clock", test_resolve_time_bucket_or_clock(kogane)),
         ("clarify-budget-and-fallback", test_clarify_budget_and_fallback(kogane)),
+    ]
+    failures = [f"{name}: {detail}" for name, (ok, detail) in checks if not ok]
+    return (not failures, "; ".join(failures))
+
+
+# ── section 29b: CLARIFYCHOICE — structural ambiguous-result picker ──────
+def test_open_app_returns_tool_ambiguous(kogane):
+    """CLARIFYCHOICE ticket, BUILD 1: a genuine inventory tie (per
+    _resolve_app_index's own tie-breaking) returns a ToolAmbiguous
+    object — never a string, never routed through _uncertainty_gate's
+    text-clarify/budget machinery at all."""
+    failures = []
+    orig_index = dict(kogane._app_index)
+    orig_db_path = kogane.DB_PATH
+    tmp_dir = tempfile.mkdtemp(prefix="kogane_test_clarifychoice_")
+    kogane.DB_PATH = os.path.join(tmp_dir, "test.db")
+    kogane._db_init()
+    try:
+        # "adobe" matches neither entry EXACTLY (both normalize to
+        # something longer) but is a substring of both, with both tied
+        # for the startswith step too — a genuine confidence-rule tie,
+        # not a resolvable single winner.
+        kogane._app_index = {
+            "Adobe Reader": r"C:\Apps\AdobeReader.exe",
+            "Adobe Acrobat": r"C:\Apps\AdobeAcrobat.exe",
+        }
+        result = kogane.tool_open_app("adobe")
+        if not isinstance(result, kogane.ToolAmbiguous):
+            failures.append(f"expected ToolAmbiguous, got "
+                             f"{type(result).__name__}: {result!r}")
+        else:
+            if result.tool != "open_app" or result.param != "name":
+                failures.append(f"wrong tool/param: {result.tool}/{result.param}")
+            labels = sorted(c["label"] for c in result.candidates)
+            if labels != ["Adobe Acrobat", "Adobe Reader"]:
+                failures.append(f"expected both real candidates, got {labels}")
+            values = {c["value"] for c in result.candidates}
+            if values != {"Adobe Reader", "Adobe Acrobat"}:
+                failures.append(f"candidate 'value' must be the raw index key "
+                                 f"needed to resume the launch, got {values}")
+            secondaries = {c["label"]: c["secondary"] for c in result.candidates}
+            if secondaries.get("Adobe Reader") != r"C:\Apps\AdobeReader.exe":
+                failures.append(f"secondary line should be the install path, "
+                                 f"got {secondaries}")
+            if result.other_args != {"original_query": "adobe"}:
+                failures.append(f"other_args must carry the original typed query "
+                                 f"for resumption/caching: {result.other_args}")
+    finally:
+        kogane._app_index = orig_index
+        kogane.DB_PATH = orig_db_path
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return (not failures, "; ".join(failures))
+
+
+def test_open_app_ambiguous_cache_only_written_by_real_pick(kogane):
+    """BUILD 3: merely SHOWING the picker must never write the resolved-
+    alias cache — only an actual pick (tool_open_app resumed with
+    original_query set, exactly what _on_clarify_choice_selected does)
+    may. Once written, the identical ambiguous name resolves instantly
+    next time — no second picker, no second ask."""
+    failures = []
+    orig_index = dict(kogane._app_index)
+    orig_startfile = kogane.os.startfile
+    orig_db_path = kogane.DB_PATH
+    tmp_dir = tempfile.mkdtemp(prefix="kogane_test_clarifychoice_cache_")
+    kogane.DB_PATH = os.path.join(tmp_dir, "test.db")
+    kogane._db_init()
+    try:
+        kogane._app_index = {
+            "Adobe Reader": r"C:\Apps\AdobeReader.exe",
+            "Adobe Acrobat": r"C:\Apps\AdobeAcrobat.exe",
+        }
+        opened = []
+        kogane.os.startfile = lambda target: opened.append(target)
+
+        first = kogane.tool_open_app("adobe")
+        if not isinstance(first, kogane.ToolAmbiguous):
+            failures.append(f"expected the first ask to be ambiguous, got {first!r}")
+        if kogane.db_get_resolved_alias("open_app", "adobe") is not None:
+            failures.append("merely showing the picker must never write the cache")
+
+        # The real pick: resume with original_query set, exactly the
+        # candidate's own value — what _on_clarify_choice_selected does.
+        picked = kogane.tool_open_app("Adobe Reader", original_query="adobe")
+        if not picked.startswith(kogane._OK_PREFIX):
+            failures.append(f"a genuine pick must launch and confirm: {picked!r}")
+        if kogane.db_get_resolved_alias("open_app", "adobe") != "Adobe Reader":
+            failures.append("a real pick must write the resolved-alias cache")
+
+        # Same ambiguous name again -> cache hit, no picker, no ask.
+        opened.clear()
+        second = kogane.tool_open_app("adobe")
+        if isinstance(second, kogane.ToolAmbiguous):
+            failures.append("a repeat of the SAME ambiguous name must hit the "
+                             "cache instead of asking again")
+        if r"C:\Apps\AdobeReader.exe" not in opened:
+            failures.append(f"cache hit should still actually launch, opened={opened}")
+    finally:
+        kogane._app_index = orig_index
+        kogane.os.startfile = orig_startfile
+        kogane.DB_PATH = orig_db_path
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return (not failures, "; ".join(failures))
+
+
+def test_round_loop_structural_ambiguous_cannot_be_suppressed(kogane):
+    """CLARIFYCHOICE ticket, BUILD 1: the round loop arms
+    _pending_clarify_choice the INSTANT a tool call returns ToolAmbiguous
+    — never gated on what the model says next. Proven by making the
+    model's OWN follow-up text talk right past the ambiguity entirely
+    ('Sure, opening it now!'); the picker must still arm regardless,
+    because nothing about arming it reads that text at all. Also proves
+    the candidate list is exactly what the TOOL decided — the model's
+    tool-call arguments can't add, remove, or reorder a single option."""
+    failures = []
+    kogane.conversation_history.clear()
+    orig_run_tool, orig_client = kogane._run_tool, kogane.groq_client
+    orig_pending = kogane._pending_clarify_choice
+    kogane._pending_clarify_choice = None
+
+    candidates = [
+        {"label": "Discord", "secondary": r"C:\Apps\Discord.exe", "value": "Discord"},
+        {"label": "Discord PTB", "secondary": r"C:\Apps\DiscordPTB.exe", "value": "Discord PTB"},
+    ]
+    ambiguous = kogane.ToolAmbiguous(
+        "open_app", "name", "Multiple apps match 'discord':", candidates,
+        {"original_query": "discord"})
+
+    run_tool_calls = []
+
+    def fake_run_tool(name, args, status_cb, reminder_cb, user_message="",
+                       files_out=None, **_kw):
+        run_tool_calls.append((name, dict(args)))
+        return ambiguous
+    kogane._run_tool = fake_run_tool
+
+    round1 = [
+        toolcall_chunk(_FakeToolCallDelta(
+            0, id="call_1", name="open_app", arguments=json.dumps({"name": "discord"}))),
+        finish_chunk("tool_calls"),
+    ]
+    # Deliberately no opener/closer filler words here — this test cares
+    # whether the picker arms regardless of the model's text, not whether
+    # BREVITY BY DEFAULT's filler-strip sanitizer (an unrelated, existing
+    # mechanism) trims a stray "Sure,"/"Let me know" from it.
+    round2 = [text_chunk("Standing by for a pick."), finish_chunk("stop")]
+    kogane.groq_client = FakeGroqClient([round1, round2])
+    try:
+        reply = kogane.ask_groq("open discord", "open discord", _noop, _noop)
+        if run_tool_calls != [("open_app", {"name": "discord"})]:
+            failures.append(f"expected exactly one open_app call, got {run_tool_calls}")
+        if kogane._pending_clarify_choice is None:
+            failures.append("structural ambiguous must arm _pending_clarify_choice "
+                             "regardless of the model's own follow-up text")
+        else:
+            pending = kogane._pending_clarify_choice
+            if pending["tool"] != "open_app" or pending["candidates"] != candidates:
+                failures.append(f"pending state doesn't match the tool's own "
+                                 f"candidates verbatim: {pending}")
+            if pending["other_args"] != {"original_query": "discord"}:
+                failures.append(f"other_args lost in transit: {pending['other_args']}")
+        if "Standing by for a pick." not in reply:
+            failures.append(f"the model's own synthesis text should still be the "
+                             f"reply body, got {reply!r}")
+    finally:
+        kogane._run_tool, kogane.groq_client = orig_run_tool, orig_client
+        kogane._pending_clarify_choice = orig_pending
+        kogane.conversation_history.clear()
+    return (not failures, "; ".join(failures))
+
+
+def test_round_loop_compound_ambiguous_still_addresses_other_segment(kogane):
+    """BUILD 3 (compound turns): 'open discord and open notepad' — discord
+    is ambiguous (mocked), notepad is a plain unique open. The OTHER
+    segment must still execute (the existing compound machinery, which
+    ClarifyChoice deliberately never bypasses or re-implements), and
+    discord's own tool call must happen EXACTLY ONCE this turn — the
+    round loop never re-runs an ambiguous call just because it didn't
+    resolve to success (idempotency: nothing about seeing ToolAmbiguous
+    triggers a retry)."""
+    failures = []
+    kogane.conversation_history.clear()
+    orig_run_tool, orig_client = kogane._run_tool, kogane.groq_client
+    orig_pending = kogane._pending_clarify_choice
+    kogane._pending_clarify_choice = None
+
+    candidates = [
+        {"label": "Discord", "secondary": "", "value": "Discord"},
+        {"label": "Discord PTB", "secondary": "", "value": "Discord PTB"},
+    ]
+    ambiguous = kogane.ToolAmbiguous(
+        "open_app", "name", "Multiple apps match 'discord':", candidates,
+        {"original_query": "discord"})
+
+    run_tool_calls = []
+
+    def fake_run_tool(name, args, status_cb, reminder_cb, user_message="",
+                       files_out=None, **_kw):
+        run_tool_calls.append((name, dict(args)))
+        if args.get("name") == "discord":
+            return ambiguous
+        return f"{kogane._OK_PREFIX}Opened Notepad."
+    kogane._run_tool = fake_run_tool
+
+    round1 = [
+        toolcall_chunk(_FakeToolCallDelta(
+            0, id="call_1", name="open_app", arguments=json.dumps({"name": "discord"}))),
+        finish_chunk("tool_calls"),
+    ]
+    round2 = [
+        toolcall_chunk(_FakeToolCallDelta(
+            0, id="call_2", name="open_app", arguments=json.dumps({"name": "notepad"}))),
+        finish_chunk("tool_calls"),
+    ]
+    round3 = [text_chunk("Done."), finish_chunk("stop")]
+    kogane.groq_client = FakeGroqClient([round1, round2, round3])
+    try:
+        kogane.ask_groq("open discord and open notepad", "open discord and open notepad",
+                         _noop, _noop)
+        discord_calls = [c for c in run_tool_calls if c[1].get("name") == "discord"]
+        notepad_calls = [c for c in run_tool_calls if c[1].get("name") == "notepad"]
+        if len(discord_calls) != 1:
+            failures.append(f"discord must be attempted exactly once this turn "
+                             f"(never retried just for being ambiguous), "
+                             f"got {len(discord_calls)}: {run_tool_calls}")
+        if len(notepad_calls) != 1:
+            failures.append(f"the OTHER segment (notepad) must still execute "
+                             f"exactly once, got {len(notepad_calls)}: {run_tool_calls}")
+        if kogane._pending_clarify_choice is None:
+            failures.append("discord's ambiguity must still arm the picker even "
+                             "inside a compound turn")
+    finally:
+        kogane._run_tool, kogane.groq_client = orig_run_tool, orig_client
+        kogane._pending_clarify_choice = orig_pending
+        kogane.conversation_history.clear()
+    return (not failures, "; ".join(failures))
+
+
+def test_clarify_choice_ticket(kogane):
+    checks = [
+        ("open_app returns ToolAmbiguous on a genuine inventory tie",
+         test_open_app_returns_tool_ambiguous(kogane)),
+        ("resolved-alias cache written only by a real pick, never a guess",
+         test_open_app_ambiguous_cache_only_written_by_real_pick(kogane)),
+        ("round loop arms the picker structurally — model text can't suppress it",
+         test_round_loop_structural_ambiguous_cannot_be_suppressed(kogane)),
+        ("compound turn: the other segment still runs, ambiguous call never retried",
+         test_round_loop_compound_ambiguous_still_addresses_other_segment(kogane)),
     ]
     failures = [f"{name}: {detail}" for name, (ok, detail) in checks if not ok]
     return (not failures, "; ".join(failures))
@@ -14311,6 +14560,9 @@ def main() -> int:
         ("assumption disclosure + undo toast (P2)", test_assumption_undo_toast),
         ("confirm gate for irreversible actions (P3)", test_confirm_gate),
         ("missing-parameter clarify prompt (P4)", test_missing_param_clarify),
+        ("CLARIFYCHOICE: structural ambiguous-result picker (ToolAmbiguous type, "
+         "cache written only by a real pick, model can't suppress, compound turns)",
+         test_clarify_choice_ticket),
         ("stop-generation button (F0)", test_stop_generation),
         ("composer draft persistence (F1)", test_composer_draft_persistence),
         ("voice input — Whisper Turbo hold-to-talk", test_voice_input),

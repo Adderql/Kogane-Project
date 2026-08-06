@@ -5,13 +5,37 @@
 Surfaced by actually using Kogane, not by re-reading old tickets. Newest
 first.
 
-1. ClarifyChoice picker widget + structural ambiguous-result trigger.
-2. Spotify match verification ("play lala with ckay" played BODY (danz);
+1. ClarifyChoice: wire the remaining ambiguous-result tools. The widget
+   + structural trigger (ToolAmbiguous type, round-loop isinstance()
+   check, ClarifyChoice picker, resolved-alias cache written only by a
+   real pick) shipped with open_app's own _resolve_app_index tie as the
+   one reference wiring. play_music, play_video, and any other tool that
+   currently guesses among multiple candidates still need their own
+   confidence rule + ToolAmbiguous return wired in — this was
+   deliberately scoped to one tool per session.
+2. CONFIRM/CLARIFY TAG-RELAY SUPPRESSION RISK (found while building
+   ClarifyChoice): _pending_confirm and _pending_clarify's widgets
+   ([CONFIRM:tool]/[NEED_PARAM:tool:param]) only render if the model
+   echoes that literal bracket tag into its own final reply text — there
+   is no code-level guarantee it does. A model paraphrase that drops the
+   tag silently drops the widget with it. Worst case: send_email and
+   delete_calendar_event, where the ConfirmBar is the ONLY safety gate on
+   an irreversible action — if the tag doesn't survive, nothing ever
+   prompts for confirmation and the tool's own "ask the player to
+   confirm via on-screen buttons" text is all that's left standing
+   between the model and an unconfirmed send/delete. Needs the same
+   structural trigger ClarifyChoice now has (arm the pending state in
+   code, render off that flag directly, never off a tag popped from
+   model text) — see ToolAmbiguous's own note in kogane.py for the
+   pattern to follow. More serious than the ambiguous-result gap this
+   session actually fixed; not fixed here on purpose (kept the two
+   changes separate) but should be picked up soon.
+3. Spotify match verification ("play lala with ckay" played BODY (danz);
    needs field-scoped query, syllable normalisation, match verification).
-3. YouTube livestream + "latest" resolution (/live redirect, RSS
+4. YouTube livestream + "latest" resolution (/live redirect, RSS
    fallback, Data API only for unknown channels).
-4. M365 recent-file access via Office registry MRU, plus xlsx creation.
-5. Template-driven document/deck generation (docx/pdf/xlsx/pptx; local
+5. M365 recent-file access via Office registry MRU, plus xlsx creation.
+6. Template-driven document/deck generation (docx/pdf/xlsx/pptx; local
    templates only, no scraping; render-verify deferred).
 
 ---
