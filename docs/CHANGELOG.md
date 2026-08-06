@@ -4,7 +4,7 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
-- **v10.02** · `PENDING` · YouTube play-video ticket: new play_video(query)
+- **v10.02** · `03b6057` · YouTube play-video ticket: new play_video(query)
   tool resolves a specific video via a Tavily search scoped to
   youtube.com (never the open web), opens it directly (autoplay), and
   reports the REAL title found — never "playing a video", never a
