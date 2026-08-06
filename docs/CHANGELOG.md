@@ -4,7 +4,7 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
-- **v10.03** · `PENDING` · Housekeeping: pending_queue.md pruned of 7
+- **v10.03** · `033b753` · Housekeeping: pending_queue.md pruned of 7
   items (1-6, 9) that had already shipped between v9.81 and v9.88 —
   a prior audit found this, and the changelog gap that let them sit
   in the queue unnoticed (they were never individually logged here)
