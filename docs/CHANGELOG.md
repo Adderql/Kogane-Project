@@ -4,6 +4,38 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
+- **v10.02** · `PENDING` · YouTube play-video ticket: new play_video(query)
+  tool resolves a specific video via a Tavily search scoped to
+  youtube.com (never the open web), opens it directly (autoplay), and
+  reports the REAL title found — never "playing a video", never a
+  silent substitution (a search that resolves nothing opens YouTube's
+  own results page and says so). Routing split from play_music:
+  video/youtube/watch/clip anywhere in a play request goes to
+  play_video; an explicit platform name always wins over the bare-play
+  default ("play X on youtube"); a bare "play a/the video" with no
+  resolvable subject falls to the model for context resolution rather
+  than searching the literal words. A narrow "on youtube" retarget
+  follow-up reuses the last play query instead of starting an empty new
+  one (deliberately separate from the still-unbuilt general
+  PendingIntent system, pending_queue.md item 2). open_url now rewrites
+  a bare YouTube-homepage URL to a real /results?search_query=<topic>
+  page whenever the player's own words named a topic — code builds the
+  URL, never trusted from the model's own composed link. STRUCTURAL
+  COMPOUND DETECTION rewrite (root cause of the reported dropped second
+  clause): compound-turn segmentation is now purely structural
+  (and/then/also/plus/comma/semicolon split, filtered to segments
+  carrying real content beyond a small closed filler-word set) instead
+  of counting recognized tool verbs, which silently undercounted any
+  message using a lead-in the verb list didn't know ("bring up a
+  discussion..., play the video" -> 1, not 2 — disabling both the
+  short-circuit guard and the v9.96 re-entry for that whole class of
+  message). The short-circuit guard and re-entry now gate on
+  segment/execution state, never a verb list; the re-entry's fallback
+  for an unrecognized-verb clause only fires once the turn has already
+  produced a genuine tool call, so an ordinary comma-joined question
+  ("why does X, compare Y") is never mistaken for a dropped action.
+  _TOOL_VERB_RE's only remaining caller is the specific,
+  order-independent clause -> tool match.
 - **v10.01** · `09b22fd` · F1 — README + packaging docs: extended the
   existing README.md (not overwritten) with a real, git-verified
   engineering log (fabrication-guard origin, three Groq failure classes,

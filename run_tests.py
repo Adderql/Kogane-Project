@@ -1638,12 +1638,23 @@ def test_action_short_circuit(kogane):
 
 # ── COMPOUND COMMANDS DROPPED BY SHORT-CIRCUIT (pending_queue section 5) ──
 def test_compound_intent_detection_table(kogane):
-    """_compound_intent_count/_is_compound_request: >=2 recognized tool-
-    verb hits (open|play|search|write|add|create|send|remind|set|queue|
-    call|draft|read|snip) means COMPOUND; 0 or 1 hits does not — including
-    the "then" regression guard (test_play_music_per_turn_cap's "play
-    money trees then something else" must stay a single intent, since a
-    bare connector word alone is deliberately not a trigger)."""
+    """_compound_intent_count/_is_compound_request (STRUCTURAL COMPOUND
+    DETECTION ticket, verb-agnostic): >=2 structural clauses — split on
+    and/then/also/plus/after-that, commas, and semicolons, then filtered
+    to clauses carrying real content beyond a small closed filler-word
+    set — means COMPOUND; 0 or 1 clauses does not. No tool-verb list is
+    involved in this decision at all (see test_compound_unrecognized_
+    verb_still_executes for the proof). Includes: the "then" regression
+    guard ("play money trees then something else" must stay single —
+    "something else" is pure filler, the trailing object of "play", not
+    an independent clause); the reported bug's own bare-comma case
+    ("bring up X on youtube, play the video" — no and/then at all); and
+    two adjective-list false-positive guards (a comma/and joining two
+    adjectives of the SAME noun, not two clauses) that a naive comma/and
+    split would wrongly flag — these stay non-compound because nothing
+    downstream (the short-circuit guard, the re-entry) needs perfect
+    precision here per CLAUDE.md rule 12, but the table still documents
+    which shapes segmentation gets right vs merely tolerates."""
     positive = [
         "open notepad and add my details",
         "open spotify and play burna boy",
@@ -1653,6 +1664,8 @@ def test_compound_intent_detection_table(kogane):
         "create a document and read it back to me",
         "snip this and search for the answer",
         "call mom and draft an email to her",
+        "bring up a discussion on youtube about feminism, play the video",
+        "fire up spotify and set a reminder in 10 minutes",
     ]
     negative = [
         "play burna boy",
@@ -1660,6 +1673,7 @@ def test_compound_intent_detection_table(kogane):
         "what's the capital of Mongolia",
         "search for asake",
         "play money trees then something else",
+        "give me a detailed explanation of the lyrics of tumo weto by mavo",
     ]
     failures = []
     for text in positive:
@@ -1672,6 +1686,202 @@ def test_compound_intent_detection_table(kogane):
                              f"(count={kogane._compound_intent_count(text)})")
     if len(positive) + len(negative) < 10:
         failures.append("expected >=10 total cases")
+    return (not failures, "; ".join(failures))
+
+
+def test_compound_reentry_never_fires_on_pure_question(kogane):
+    """STATE-GATED FALLBACK: a message that segments into >=2 structural
+    clauses purely from an ordinary comma inside a single analytical
+    question ("why does X happen, compare with Y") must never be
+    treated as having a dropped action when the turn produced ZERO tool
+    calls — there is no execution evidence to justify inventing one.
+    _unaddressed_compound_clauses's unknown-verb fallback only applies
+    once the turn has ALREADY produced at least one genuine tool call
+    (see its own docstring)."""
+    text = "why does OSPF elect a DR, compare with point-to-point"
+    failures = []
+    segs = kogane._split_compound_clauses(text)
+    if len(segs) < 2:
+        failures.append(f"test assumption broken: expected >=2 segments, got {segs!r}")
+    unaddressed = kogane._unaddressed_compound_clauses(text, [])
+    if unaddressed:
+        failures.append(f"zero tool calls this turn must never yield unaddressed "
+                         f"clauses, got {unaddressed!r}")
+    return (not failures, "; ".join(failures))
+
+
+def test_compound_segmentation_end_to_end(kogane):
+    """STRUCTURAL COMPOUND DETECTION, end-to-end: the reported bug's own
+    input — 'bring up a discussion on youtube about feminism, play the
+    video' — segments into 2 structural clauses (a bare comma, no and/
+    then at all) and, run for real through the round loop, BOTH clauses
+    execute. Verb-counting used to undercount this to 1 ("bring up"
+    matched no verb in the old list, only "play" did), which silently
+    disabled the short-circuit guard's compound suppression AND the
+    re-entry mechanism — the second clause was dropped, not skipped by
+    the model. Mocked at the _run_tool boundary so this proves the ROUND
+    LOOP's own gating, not just the segmentation function in isolation."""
+    import io, contextlib
+    text = "bring up a discussion on youtube about feminism, play the video"
+    failures = []
+    segs = kogane._split_compound_clauses(text)
+    if len(segs) != 2:
+        failures.append(f"expected 2 structural segments, got {segs!r}")
+
+    kogane.conversation_history.clear()
+    orig_run_tool, orig_client = kogane._run_tool, kogane.groq_client
+    calls = []
+
+    def fake_run_tool(name, args, status_cb, reminder_cb, user_message="", files_out=None, **_kw):
+        calls.append(name)
+        if name == "open_url":
+            return "OK: Opened youtube.com in your browser."
+        if name == "play_video":
+            return "OK: Playing 'Feminism Explained' on YouTube."
+        return "ok"
+
+    kogane._run_tool = fake_run_tool
+    round1 = [
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_1", name="open_url",
+                        arguments=json.dumps({"url": "https://youtube.com"}))),
+        finish_chunk("tool_calls"),
+    ]
+    round2 = [
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_2", name="play_video",
+                        arguments=json.dumps({"query": "feminism discussion"}))),
+        finish_chunk("tool_calls"),
+    ]
+    round3 = [text_chunk("Feminism discussion pulled up and the video's playing."),
+              finish_chunk("stop")]
+    client = FakeGroqClient([round1, round2, round3])
+    kogane.groq_client = client
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            kogane.ask_groq(text, text, _noop, _noop)
+        out = buf.getvalue()
+        if calls != ["open_url", "play_video"]:
+            failures.append(f"expected both clauses to execute in order, got {calls!r}")
+        if "short-circuit: open_url" in out:
+            failures.append("open_url must NOT short-circuit on a compound turn — "
+                             "that's exactly how the second clause got dropped")
+        if len(client.chat.completions.calls) != 3:
+            failures.append(f"expected exactly 3 model rounds, got "
+                             f"{len(client.chat.completions.calls)}")
+    finally:
+        kogane._run_tool, kogane.groq_client = orig_run_tool, orig_client
+        kogane.conversation_history.clear()
+    return (not failures, "; ".join(failures))
+
+
+def test_compound_single_intent_no_regression(kogane):
+    """FAIL-SAFE, NOT EAGER (CLAUDE.md rule 12): a genuinely single-
+    intent turn (one structural clause) must still short-circuit in
+    exactly ONE model round — the segmentation-based compound guard
+    must never cost an ordinary single-action turn an extra round-trip.
+    round2 is deliberately left unqueued, so an accidental extra round
+    raises loudly instead of silently passing; the elapsed time is
+    printed as timing evidence."""
+    import io, contextlib, time
+    kogane.conversation_history.clear()
+    orig_run_tool, orig_client = kogane._run_tool, kogane.groq_client
+
+    def fake_run_tool(name, args, status_cb, reminder_cb, user_message="", files_out=None, **_kw):
+        if name == "open_app":
+            return "OK: Opened Notepad."
+        return "ok"
+
+    kogane._run_tool = fake_run_tool
+    round1 = [
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_1", name="open_app",
+                        arguments=json.dumps({"name": "notepad"}))),
+        finish_chunk("tool_calls"),
+    ]
+    client = FakeGroqClient([round1])   # round2 deliberately unqueued
+    kogane.groq_client = client
+    failures = []
+    try:
+        buf = io.StringIO()
+        t0 = time.perf_counter()
+        with contextlib.redirect_stdout(buf):
+            reply = kogane.ask_groq("open notepad", "open notepad", _noop, _noop)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        out = buf.getvalue()
+        if len(client.chat.completions.calls) != 1:
+            failures.append(f"expected exactly 1 model round, got "
+                             f"{len(client.chat.completions.calls)}")
+        if "short-circuit: open_app" not in out:
+            failures.append(f"expected the short-circuit to fire, got {out!r}")
+        if reply != "Opened Notepad.":
+            failures.append(f"expected the short-circuited tool text verbatim, got {reply!r}")
+        print(f"[test] single-intent short-circuit timing: {elapsed_ms:.2f}ms, "
+              f"{len(client.chat.completions.calls)} model round(s)")
+    finally:
+        kogane._run_tool, kogane.groq_client = orig_run_tool, orig_client
+        kogane.conversation_history.clear()
+    return (not failures, "; ".join(failures))
+
+
+def test_compound_unrecognized_verb_still_executes(kogane):
+    """VERB-AGNOSTIC BY DESIGN: 'fire up spotify' uses a lead-in verb
+    _TOOL_VERB_RE has never heard of — only the closed, deliberately
+    small verb->tool map is used for SPECIFIC re-entry matching (see
+    _clause_expected_tools's own docstring), and the compound path no
+    longer depends on it at all. Segmentation alone (2 structural
+    clauses joined by "and") is what keeps the short-circuit from
+    ending the turn after the first tool call, giving the model room to
+    execute BOTH clauses — proving the mechanism doesn't need to
+    recognize "fire up" as anything in particular."""
+    import io, contextlib
+    text = "fire up spotify and set a reminder in 10 minutes"
+    failures = []
+    if kogane._TOOL_VERB_RE.search("fire up"):
+        failures.append("test assumption broken: 'fire up' must NOT be a "
+                         "recognized tool verb, or this test proves nothing")
+    segs = kogane._split_compound_clauses(text)
+    if len(segs) != 2:
+        failures.append(f"expected 2 structural segments, got {segs!r}")
+
+    kogane.conversation_history.clear()
+    orig_run_tool, orig_client = kogane._run_tool, kogane.groq_client
+    calls = []
+
+    def fake_run_tool(name, args, status_cb, reminder_cb, user_message="", files_out=None, **_kw):
+        calls.append(name)
+        if name == "open_app":
+            return "OK: Opened Spotify."
+        if name == "set_reminder":
+            return "OK: Reminder set: 'Reminder' in 10 minutes (saved — survives restarts)."
+        return "ok"
+
+    kogane._run_tool = fake_run_tool
+    round1 = [
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_1", name="open_app",
+                        arguments=json.dumps({"name": "spotify"}))),
+        finish_chunk("tool_calls"),
+    ]
+    round2 = [
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_2", name="set_reminder",
+                        arguments=json.dumps({"minutes": 10, "message": "Reminder"}))),
+        finish_chunk("tool_calls"),
+    ]
+    round3 = [text_chunk("Spotify's open and the reminder's set."), finish_chunk("stop")]
+    client = FakeGroqClient([round1, round2, round3])
+    kogane.groq_client = client
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            kogane.ask_groq(text, text, _noop, _noop)
+        out = buf.getvalue()
+        if calls != ["open_app", "set_reminder"]:
+            failures.append(f"expected BOTH clauses to execute despite the "
+                             f"unrecognized 'fire up' verb, got {calls!r}")
+        if "short-circuit: open_app" in out:
+            failures.append("open_app must not short-circuit away the second "
+                             "clause on a compound turn")
+    finally:
+        kogane._run_tool, kogane.groq_client = orig_run_tool, orig_client
+        kogane.conversation_history.clear()
     return (not failures, "; ".join(failures))
 
 
@@ -2342,6 +2552,14 @@ def test_compound_commands(kogane):
         ("status dedup sighting 2 (v9.57: is_first_tool_this_turn regression)",
          test_status_dedup_sighting2_is_first_tool_regression(kogane)),
         ("compound-intent-detection-table", test_compound_intent_detection_table(kogane)),
+        ("STRUCTURAL COMPOUND DETECTION: re-entry never fires on a pure question",
+         test_compound_reentry_never_fires_on_pure_question(kogane)),
+        ("STRUCTURAL COMPOUND DETECTION: reported bug segments + both clauses run end-to-end",
+         test_compound_segmentation_end_to_end(kogane)),
+        ("STRUCTURAL COMPOUND DETECTION: single-intent turn still short-circuits, no regression",
+         test_compound_single_intent_no_regression(kogane)),
+        ("STRUCTURAL COMPOUND DETECTION: unrecognized verb clause still executes",
+         test_compound_unrecognized_verb_still_executes(kogane)),
         ("short-circuit-guard (2-intent turn keeps going)",
          test_compound_short_circuit_guard(kogane)),
         ("tool-call-cap (4 actions, progress-honesty reply)",
@@ -4605,6 +4823,167 @@ def test_latest_video(kogane):
          test_latest_video_fastpath_matcher(kogane)),
         ("opens /videos tab (never homepage), honest wording",
          test_latest_video_opens_videos_tab_not_homepage(kogane)),
+    ]
+    failures = [f"{name}: {detail}" for name, (ok, detail) in checks if not ok]
+    return (not failures, "; ".join(failures))
+
+
+# ── YOUTUBE PLAY-VIDEO ticket: play_video tool, music/video routing
+# split, open_url search-query preservation, "on youtube" retarget ─────
+def test_play_video_fastpath_matcher(kogane):
+    """FIX B: video-signal words ('video'/'youtube'/'watch'/'clip') route
+    to play_video, not play_music; an explicit platform name always wins
+    over the bare-play default; a bare 'play a/the video' with no
+    resolvable subject matches NEITHER fast path (falls to the model for
+    context resolution, e.g. what was just discussed)."""
+    failures = []
+    if kogane._match_play_video_fastpath("play a video about OSPF") != "OSPF":
+        failures.append("expected 'OSPF' from 'play a video about OSPF'")
+    if kogane._match_play_video_fastpath("play the youtube video on network security") \
+            != "network security":
+        failures.append("expected 'network security' from the youtube-video phrasing")
+    if kogane._match_play_video_fastpath("play kendrick on youtube") != "kendrick":
+        failures.append("expected 'kendrick' from 'play kendrick on youtube'")
+    if kogane._match_play_music_fastpath("play kendrick on youtube") is not None:
+        failures.append("explicit 'on youtube' must never fastpath to play_music")
+    for text in ("play a video", "play the video", "play a video."):
+        if kogane._match_play_video_fastpath(text) is not None:
+            failures.append(f"{text!r} has no resolvable subject yet, expected None, "
+                             f"got {kogane._match_play_video_fastpath(text)!r}")
+        if kogane._match_play_music_fastpath(text) is not None:
+            failures.append(f"{text!r} names video — must never fastpath to "
+                             f"play_music either")
+    if kogane._match_play_music_fastpath("play burna boy") != "burna boy":
+        failures.append("'play burna boy' must still fastpath to play_music")
+    if kogane._match_play_video_fastpath("play burna boy") is not None:
+        failures.append("'play burna boy' must never match the video fastpath")
+    return (not failures, "; ".join(failures))
+
+
+def test_play_video_tool_resolution(kogane):
+    """FIX A: resolves the top youtube.com-scoped Tavily /watch?v= result
+    and reports its REAL title (rule 14: verify the result against the
+    request); a query with no resolvable video falls back to opening
+    YouTube's own search results and says so honestly — never a silent
+    substitution or a fabricated 'now playing'."""
+    failures = []
+    orig_client_getter = kogane._get_tavily_client
+    orig_open = kogane.webbrowser.open
+    opened = []
+    kogane.webbrowser.open = lambda u: (opened.append(u), True)[1]
+
+    class _FakeTavily:
+        def __init__(self, results):
+            self._results = results
+        def search(self, query, max_results=5, include_domains=None):
+            if include_domains != ["youtube.com"]:
+                raise AssertionError(f"expected a youtube.com-scoped search, "
+                                      f"got include_domains={include_domains!r}")
+            return {"results": self._results}
+
+    try:
+        kogane._get_tavily_client = lambda: _FakeTavily([
+            {"url": "https://www.youtube.com/watch?v=abc12345678",
+             "title": "Feminism Explained - A Discussion"}])
+        result = kogane.tool_play_video("feminism discussion")
+        if "Feminism Explained - A Discussion" not in result:
+            failures.append(f"expected the REAL video title in the result, got {result!r}")
+        if not opened or "watch?v=abc12345678" not in opened[-1]:
+            failures.append(f"expected the specific video URL to open, got {opened!r}")
+        if not result.startswith(kogane._OK_PREFIX):
+            failures.append(f"a resolved video is a confirmed success, expected the "
+                             f"_OK_PREFIX marker, got {result!r}")
+
+        opened.clear()
+        kogane._get_tavily_client = lambda: _FakeTavily([])   # nothing resolves
+        result2 = kogane.tool_play_video("totally unresolvable obscure query")
+        if "search results instead" not in result2.lower():
+            failures.append(f"expected the honest search-results fallback wording, "
+                             f"got {result2!r}")
+        if not opened or "results?search_query=" not in opened[-1]:
+            failures.append(f"expected the fallback to open YouTube search results, "
+                             f"got {opened!r}")
+    finally:
+        kogane._get_tavily_client = orig_client_getter
+        kogane.webbrowser.open = orig_open
+    return (not failures, "; ".join(failures))
+
+
+def test_open_url_youtube_topic_preservation(kogane):
+    """FIX C (CLAUDE.md rule 13, CODE BUILDS THE URL): open_url given a
+    bare YouTube homepage never opens it literally when the player's OWN
+    words named a topic alongside 'youtube' — the topic is recovered
+    from their text and a real /results?search_query=<topic> URL is
+    built in code, never trusting the model's own bare link. A URL that
+    already carries a real path (a video link, a channel) is left
+    untouched — this guard only rewrites the bare-homepage case."""
+    failures = []
+    orig_open = kogane.webbrowser.open
+    opened = []
+    kogane.webbrowser.open = lambda u: (opened.append(u), True)[1]
+    kogane.conversation_history.clear()
+    try:
+        text = "bring up a discussion on youtube about feminism, play the video"
+        kogane.conversation_history.append({"role": "user", "content": text})
+        result = kogane.tool_open_url("youtube.com")
+        if not opened or "results?search_query=feminism" not in opened[-1]:
+            failures.append(f"expected the topic-preserving search URL, got {opened!r}")
+        if not result.startswith(kogane._OK_PREFIX):
+            failures.append(f"expected a confirmed success, got {result!r}")
+
+        opened.clear()
+        kogane.conversation_history.clear()
+        kogane.conversation_history.append(
+            {"role": "user", "content": "open my youtube channel"})
+        kogane.tool_open_url("https://www.youtube.com/@somechannel")
+        if opened != ["https://www.youtube.com/@somechannel"]:
+            failures.append(f"a URL with a real path must never be rewritten, "
+                             f"got {opened!r}")
+    finally:
+        kogane.webbrowser.open = orig_open
+        kogane.conversation_history.clear()
+    return (not failures, "; ".join(failures))
+
+
+def test_retarget_youtube_fastpath(kogane):
+    """FIX B item 4: 'on youtube' as a bare follow-up retargets the LAST
+    thing asked to play, instead of starting a new, empty request — the
+    reported bug's own follow-up failure ('play a video' after the first
+    turn routed to Spotify). Expires after the retarget window so a
+    stale 'on youtube' days later doesn't resurrect an old query. This
+    is a deliberately narrow, single-slot mechanism — NOT the general
+    PendingIntent system (pending_queue.md item 2, not yet built)."""
+    failures = []
+    orig_query, orig_at = kogane._LAST_PLAY_QUERY, kogane._LAST_PLAY_QUERY_AT
+    try:
+        kogane._remember_play_query("feminism discussion")
+        if kogane._match_retarget_youtube_fastpath("on youtube") != "feminism discussion":
+            failures.append("expected 'on youtube' to retarget the last play query")
+        if kogane._match_retarget_youtube_fastpath("watch it on youtube") \
+                != "feminism discussion":
+            failures.append("expected 'watch it on youtube' to retarget too")
+        if kogane._match_retarget_youtube_fastpath("open notepad") is not None:
+            failures.append("an unrelated message must never be treated as a retarget")
+
+        kogane._LAST_PLAY_QUERY_AT = kogane.datetime.now() - kogane.timedelta(
+            seconds=kogane._LAST_PLAY_RETARGET_WINDOW_S + 1)
+        if kogane._match_retarget_youtube_fastpath("on youtube") is not None:
+            failures.append("a stale retarget past the window must expire")
+    finally:
+        kogane._LAST_PLAY_QUERY, kogane._LAST_PLAY_QUERY_AT = orig_query, orig_at
+    return (not failures, "; ".join(failures))
+
+
+def test_youtube_play_video_ticket(kogane):
+    checks = [
+        ("play_video fast-path matcher (video signal, explicit platform wins, "
+         "bare-video falls to model)", test_play_video_fastpath_matcher(kogane)),
+        ("play_video tool resolution (real title, honest search-results fallback)",
+         test_play_video_tool_resolution(kogane)),
+        ("open_url YouTube search-query preservation (CODE BUILDS THE URL)",
+         test_open_url_youtube_topic_preservation(kogane)),
+        ("'on youtube' retarget follow-up (+ expiry)",
+         test_retarget_youtube_fastpath(kogane)),
     ]
     failures = [f"{name}: {detail}" for name, (ok, detail) in checks if not ok]
     return (not failures, "; ".join(failures))
@@ -11216,9 +11595,17 @@ def test_research_short_circuit_end_to_end(kogane):
         # text), so no further chat-completion round is ever consumed.
         client = FakeGroqClient([toolcall_round, synth_message])
         kogane.groq_client = client
-        reply = kogane.ask_groq("give me a thorough, accurate explanation of the "
+        # NOTE: deliberately no comma/and here — this exercises research()'s
+        # own short-circuit specifically, and a comma-joined adjective pair
+        # ("thorough, accurate explanation") is exactly the kind of ordinary
+        # prose the STRUCTURAL COMPOUND DETECTION ticket's segmentation
+        # legitimately (and, per CLAUDE.md rule 12, acceptably) treats as 2
+        # segments — which would suppress the short-circuit this test is
+        # actually about. See test_compound_single_intent_no_regression for
+        # the fail-safe/no-regression guarantee itself.
+        reply = kogane.ask_groq("give me a detailed explanation of the "
                                  "lyrics of tumo weto by mavo",
-                                 "give me a thorough, accurate explanation of the "
+                                 "give me a detailed explanation of the "
                                  "lyrics of tumo weto by mavo", _noop, _noop)
         if "Mavo" not in reply or "Sources:" not in reply:
             failures.append(f"expected the research display text short-circuited "
@@ -13878,6 +14265,9 @@ def main() -> int:
          test_app_discovery_index),
         ("site search — act don't offer (fast-path + URL guard)", test_site_search),
         ("latest video — act don't offer (fast-path, never the homepage)", test_latest_video),
+        ("YOUTUBE PLAY-VIDEO: play_video tool, music/video routing split, "
+         "open_url search-query preservation, 'on youtube' retarget",
+         test_youtube_play_video_ticket),
         ("short-circuit requires OK marker", test_short_circuit_requires_ok_marker),
         ("Google Calendar honesty (URL + wording + fabrication guard)",
          test_google_calendar_honesty),

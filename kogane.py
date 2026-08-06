@@ -131,7 +131,7 @@ from kogane_animation import (
 )
 
 # ── CONFIG ────────────────────────────────────────────────────────────
-BUILD_TAG    = "v10.01 2026-08-06"
+BUILD_TAG    = "v10.02 2026-08-06"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 HOTKEY       = "ctrl+space"
 HOTKEY_SNIP  = "ctrl+shift+s"
@@ -343,7 +343,15 @@ anywhere in context) call play_music with kind='recent' right away — never ask
 player what to play first, that is a worse experience than just playing something \
 from their own recent listening. play_music executes at most once per turn; if you \
 already started something this turn, do not call it again — tell the player what \
-changed and let them ask explicitly if they want something different. For \
+changed and let them ask explicitly if they want something different. VIDEO: \
+"video"/"youtube"/"watch"/"clip" anywhere in a play request means play_video, never \
+play_music — play_video finds and opens a SPECIFIC YouTube video (autoplays) and \
+reports its real title; play_music is Spotify AUDIO ONLY and can never satisfy a \
+video request. An explicit platform name always wins over the bare-play default: \
+"play X on youtube" is play_video even though bare "play X" would be play_music. \
+Resolve a vague "the video"/"that video" from what was just discussed or opened \
+this turn, the same way you resolve music pronouns above — never search the \
+literal words "the video". For \
 well-known sites you can construct the URL directly \
 without searching: YouTube channels are youtube.com/@<name>, Twitter/X is x.com/<name>, \
 Instagram is instagram.com/<name>, GitHub is github.com/<user>, subreddits are \
@@ -2581,6 +2589,26 @@ def _model_hallucinated_amazon_asin(url: str) -> str | None:
         return None  # the player pasted this themselves — never blocked
     return asin
 
+def _youtube_topic_from_player_text(player_text: str) -> str | None:
+    """Recovers a topic the player named alongside "youtube" from their
+    OWN structural clause (see _split_compound_clauses) — never the
+    model's URL. Handles 'youtube about/on/for/of <topic>' and the
+    reversed 'about/on/for/of <topic> ... youtube' shape; returns None
+    (never a guess) when neither is found, in which case tool_open_url
+    leaves the model's own URL untouched."""
+    for clause in _split_compound_clauses(player_text or ""):
+        if not re.search(r"\byoutube\b", clause, re.IGNORECASE):
+            continue
+        m = re.search(r"\byoutube\b.{0,20}?\b(?:about|on|for|of)\s+(.+)$",
+                       clause, re.IGNORECASE)
+        if m:
+            return m.group(1).strip().rstrip(".!?")
+        m = re.search(r"\b(?:about|on|for|of)\s+(.+?)\s+.{0,20}?\byoutube\b",
+                       clause, re.IGNORECASE)
+        if m:
+            return m.group(1).strip().rstrip(".!?")
+    return None
+
 def tool_open_url(url: str) -> str:
     url = url.strip()
     if not re.match(r"^https?://", url, re.IGNORECASE):
@@ -2608,6 +2636,25 @@ def tool_open_url(url: str) -> str:
                     f"Amazon search results for '{fallback_query}' instead." + tag)
         except Exception as exc:
             return f"Could not open the browser: {_fmt_err(exc)}"
+    # SEARCH-QUERY PRESERVATION (CLAUDE.md rule 13, CODE BUILDS THE URL):
+    # the reported bug — "bring up a discussion on youtube about
+    # feminism, play the video" — opened bare youtube.com with the topic
+    # dropped entirely, because this tool used to trust whatever URL the
+    # model composed with zero verification. A system-prompt instruction
+    # telling the model to build /results?search_query=... itself is not
+    # an implementation (rule 8) — this rewrites a bare YouTube homepage
+    # deterministically whenever the player's own words named a topic
+    # alongside YouTube, the same pattern the ASIN guard above already
+    # uses for Amazon.
+    parsed_url = _uparse.urlparse(url)
+    if (parsed_url.netloc.lower() in ("youtube.com", "www.youtube.com")
+            and not parsed_url.path.strip("/") and not parsed_url.query):
+        topic = _youtube_topic_from_player_text(_last_player_text())
+        if topic:
+            print(f"[Kogane] open_url: bare YouTube homepage with a topic in the "
+                  f"player's own text ('{topic}') — rerouting to search results",
+                  flush=True)
+            url = SEARCH_URLS["youtube"].format(q=quote_plus(topic))
     before = _snapshot_state()
     try:
         webbrowser.open(url)
@@ -2623,6 +2670,71 @@ def tool_open_url(url: str) -> str:
             return (f"{_OK_PREFIX}OPENED A PREFILLED EVENT IN GOOGLE CALENDAR — "
                      f"NOT SAVED YET. The player must click Save." + tag)
         return f"{_OK_PREFIX}Opened {domain} in your browser." + tag
+    except Exception as exc:
+        return f"Could not open the browser: {_fmt_err(exc)}"
+
+_YOUTUBE_WATCH_ID_RE = re.compile(r"(?:[?&]v=|youtu\.be/|/shorts/)([A-Za-z0-9_-]{11})")
+
+def _extract_youtube_video_id(url: str) -> str | None:
+    m = _YOUTUBE_WATCH_ID_RE.search(url or "")
+    return m.group(1) if m else None
+
+def _tavily_youtube_watch_results(query: str) -> list:
+    """YOUTUBE PLAY-VIDEO ticket, FIX A: Tavily search scoped to
+    youtube.com only (include_domains) — mirrors _tavily_search_urls's
+    shape but deliberately never widened to the open web, since a stray
+    non-YouTube hit here would open the wrong site entirely."""
+    client = _get_tavily_client()
+    if client is None:
+        return []
+    try:
+        resp = client.search(query, max_results=5, include_domains=["youtube.com"])
+    except Exception as exc:
+        print(f"[Kogane] tavily youtube search failed for {query!r}: {_fmt_err(exc)}",
+              flush=True)
+        return []
+    results = (resp.get("results") or []) if isinstance(resp, dict) else []
+    return [{"url": r.get("url") or "", "title": r.get("title") or ""}
+            for r in results if r.get("url")]
+
+def tool_play_video(query: str) -> str:
+    """YOUTUBE PLAY-VIDEO ticket, FIX A: separate from play_music
+    (Spotify audio only) — resolves a specific YouTube video via a
+    Tavily search scoped to youtube.com, takes the first genuine
+    /watch?v=<id> (or youtu.be/shorts) result, and opens it directly
+    (autoplay on load IS the playback action, unlike open_url to a
+    search page). NEVER SILENTLY SUBSTITUTE (rule 14, VERIFY THE RESULT
+    AGAINST THE REQUEST): a search that resolves no specific video falls
+    back to opening YouTube's own search results page and says exactly
+    that happened, rather than guessing or claiming a video is playing
+    when it isn't. Reports the ACTUAL video title found, never a generic
+    "playing a video"."""
+    query = query.strip()
+    if not query:
+        return "What video should I play?"
+    _tlog(f"play_video entry (query={query!r})")
+    results = _tavily_youtube_watch_results(query)
+    video = next(
+        ((r["url"], r["title"], vid) for r in results
+         if (vid := _extract_youtube_video_id(r["url"]))),
+        None)
+    before = _snapshot_state()
+    if video is None:
+        search_url = SEARCH_URLS["youtube"].format(q=quote_plus(query))
+        try:
+            webbrowser.open(search_url)
+            tag = _format_verify_tag("open_url", search_url, None, before)
+            return (f"{_OK_PREFIX}Couldn't resolve a specific video for '{query}' — "
+                    f"opened YouTube search results instead." + tag)
+        except Exception as exc:
+            return f"Could not open the browser: {_fmt_err(exc)}"
+    _url, title, video_id = video
+    watch_url = f"https://www.youtube.com/watch?v={video_id}"
+    try:
+        webbrowser.open(watch_url)
+        tag = _format_verify_tag("open_url", watch_url, None, before)
+        display_title = title.strip() or query
+        return f"{_OK_PREFIX}Playing '{display_title}' on YouTube." + tag
     except Exception as exc:
         return f"Could not open the browser: {_fmt_err(exc)}"
 
@@ -5903,6 +6015,12 @@ def _match_media_fastpath(text: str) -> str | None:
 # handle those as before. Checked AFTER _match_media_fastpath so "play
 # music"/"play" (resume-playback intent) are never shadowed by this.
 _PLAY_MUSIC_FASTPATH_RE = re.compile(r"^play\s+(.+)$", re.IGNORECASE)
+# YOUTUBE PLAY-VIDEO ticket, FIX B: an explicit platform/media-shape word
+# always wins over the play_music default — "video", "youtube", "watch",
+# "clip" (any form) mean the player wants play_video, never Spotify.
+# Checked by _match_play_music_fastpath itself (not just ordering in the
+# router below) so the exclusion holds regardless of call site.
+_VIDEO_SIGNAL_RE = re.compile(r"\b(?:videos?|youtube|watch|clips?)\b", re.IGNORECASE)
 
 def _match_play_music_fastpath(text: str) -> str | None:
     stripped = text.strip()
@@ -5912,7 +6030,77 @@ def _match_play_music_fastpath(text: str) -> str | None:
     if not m:
         return None
     query = m.group(1).strip().rstrip(".!")
+    if query and _VIDEO_SIGNAL_RE.search(query):
+        return None
     return query or None
+
+# "play <query with a video signal word>" — the reported bug: "play a
+# video" and "play the video" both used to fall through to the play_music
+# fastpath above (any non-empty query matched, no disambiguation at all)
+# and started Spotify. Checked separately from _match_play_music_fastpath
+# so both stay simple; a leading filler phrase ("a video about", "the
+# youtube video on") and a trailing "on youtube" are stripped so the
+# actual search term submitted is clean — mirrors _strip_query_filler's
+# own reasoning for site-search queries.
+_PLAY_VIDEO_LEAD_FILLER_RE = re.compile(
+    r"^(?:a|an|the)\s+(?:youtube\s+)?(?:video|clip)\s+(?:about|on|of|for)\s+",
+    re.IGNORECASE)
+_PLAY_VIDEO_TRAILING_PLATFORM_RE = re.compile(r"\s+on\s+youtube$", re.IGNORECASE)
+
+def _match_play_video_fastpath(text: str) -> str | None:
+    stripped = text.strip()
+    if "?" in stripped or len(stripped.split()) > 10:
+        return None
+    m = _PLAY_MUSIC_FASTPATH_RE.match(stripped)
+    if not m:
+        return None
+    rest = m.group(1).strip().rstrip(".!")
+    if not rest or not _VIDEO_SIGNAL_RE.search(rest):
+        return None
+    query = _PLAY_VIDEO_TRAILING_PLATFORM_RE.sub("", rest)
+    query = _PLAY_VIDEO_LEAD_FILLER_RE.sub("", query).strip()
+    # Bare "play a video"/"play the video" with no resolvable subject —
+    # nothing to search yet (the video's subject may need to come from
+    # conversation context, e.g. what was just discussed). Let the model
+    # handle it rather than searching a literal "a video"/"the video".
+    if not query or _is_generic_query(query):
+        return None
+    return query
+
+# RETARGET STATE (FIX B item 4): a single last-play-query slot, narrow
+# and deliberately separate from the general PendingIntent system
+# (pending_queue.md item 2, not yet built) — just enough to let a bare
+# "on youtube" follow-up retarget the LAST thing asked to play onto
+# YouTube, instead of being read as a brand-new, subject-less request.
+# Expires after a short window so a stale "on youtube" doesn't resurrect
+# an old query days later.
+_LAST_PLAY_QUERY: str | None = None
+_LAST_PLAY_QUERY_AT: datetime | None = None
+_LAST_PLAY_RETARGET_WINDOW_S = 900  # 15 minutes
+
+def _remember_play_query(query: str) -> None:
+    global _LAST_PLAY_QUERY, _LAST_PLAY_QUERY_AT
+    q = (query or "").strip()
+    if q and not _is_generic_query(q):
+        _LAST_PLAY_QUERY, _LAST_PLAY_QUERY_AT = q, datetime.now()
+
+_RETARGET_YOUTUBE_RE = re.compile(
+    r"^(?:on\s+youtube|watch\s+(?:it|that)\s+on\s+youtube|"
+    r"(?:play|open|watch)\s+(?:it|that)\s+on\s+youtube)[.!]?$", re.IGNORECASE)
+
+def _match_retarget_youtube_fastpath(text: str) -> str | None:
+    """Bare 'on youtube' (or 'watch it on youtube') right after a play
+    request retargets the LAST thing asked to play onto YouTube instead
+    of being read as a new, empty request — the reported bug's own
+    follow-up failure ('play a video' after the first turn routed to
+    Spotify)."""
+    if not _RETARGET_YOUTUBE_RE.match(text.strip()):
+        return None
+    if _LAST_PLAY_QUERY is None or _LAST_PLAY_QUERY_AT is None:
+        return None
+    if (datetime.now() - _LAST_PLAY_QUERY_AT).total_seconds() > _LAST_PLAY_RETARGET_WINDOW_S:
+        return None
+    return _LAST_PLAY_QUERY
 
 # ── SITE SEARCH — act, don't offer ──────────────────────────────────────
 # An explicit "open/search <site> for <query>" is a clear enough form to
@@ -7512,6 +7700,12 @@ TOOL_SPECS = [
             "count": {"type": "integer", "description": "Queue only: how many tracks to queue (max 5).", "default": 1}},
             "required": ["query"]}}},
     {"type": "function", "function": {
+        "name": "play_video",
+        "description": "Search YouTube and open a SPECIFIC matching video directly (autoplays on load) — separate from play_music, which is Spotify AUDIO only and never plays video. Use when the player names video/YouTube/watch/clip, or wants to watch something rather than just listen ('play a video about X', 'play the youtube video on X', 'watch X', 'play X on youtube'). An explicit platform name always wins: 'play <artist> on youtube' goes here, not play_music. If 'the video'/'that video' is vague, resolve its subject from what was just discussed or opened this turn (the same way play_music resolves music pronouns from context) — never search the literal words 'the video'. Reports the ACTUAL video title found; if nothing specific can be resolved, opens YouTube's own search results and says so — never guesses or claims a video is playing when it isn't.",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "What to search for on YouTube — the resolved subject, not filler like 'the video'."}},
+            "required": ["query"]}}},
+    {"type": "function", "function": {
         "name": "get_current_time",
         "description": "Get the current local date and time. The system prompt's CURRENT CONTEXT block already carries NOW — answer casual time/date questions ('what day is it', 'is it friday') from that directly, no call needed. Call this only when precision matters for scheduling (computing a reminder's fire time, a relative calendar date).",
         "parameters": {"type": "object", "properties": {}}}},
@@ -7753,6 +7947,11 @@ _TOOL_GATES = (
         r"\bby\s+(?-i:[A-Z])[A-Za-z'.-]*\b",
         re.IGNORECASE),
      ("play_music", "media_control", "reconnect_spotify")),
+    # YOUTUBE PLAY-VIDEO ticket, FIX B: attaches play_video's schema
+    # whenever the message names video/YouTube/watch/clip, independent
+    # of whether "play" itself is present (e.g. "watch a video about X").
+    (re.compile(r"\b(?:video|videos|youtube|watch|clip|clips)\b", re.IGNORECASE),
+     ("play_video",)),
     (re.compile(r"\b(?:remin[a-z]{0,4}|timer|alert)\b|"
                 r"\bin\s+\d+\s*(?:min(?:ute)?s?|hours?)\b", re.IGNORECASE),
      ("set_reminder",)),
@@ -8447,6 +8646,10 @@ def _run_tool(name: str, args: dict, status_cb, reminder_cb, user_message: str =
         result = blocked if blocked is not None else tool_search_web(query)
     elif name == "open_url":
         result = tool_open_url(str(args.get("url", "")))
+    elif name == "play_video":
+        video_query = str(args.get("query", ""))
+        _remember_play_query(video_query)
+        result = tool_play_video(video_query)
     elif name == "play_music":
         try:
             queue_count = int(args.get("count", 1) or 1)
@@ -8472,6 +8675,8 @@ def _run_tool(name: str, args: dict, status_cb, reminder_cb, user_message: str =
                 effective_query, effective_kind = parsed["query"], parsed["kind"]
             print(f"[Kogane] music intent: kind={effective_kind} "
                   f"query={effective_query!r} (path=model)", flush=True)
+        if action == "play":
+            _remember_play_query(effective_query)
         result = tool_play_music(effective_query, effective_kind, status_cb,
                                   action, queue_count)
         _update_music_state(result)
@@ -9203,7 +9408,7 @@ _rt_awaiting_identify_name: bool = False
 # fallbacks) still needs the follow-up call for synthesis or honest
 # failure wording.
 ACTION_TOOLS = {"play_music", "media_control", "set_reminder", "open_app",
-                 "open_url", "create_calendar_event", "start_call"}
+                 "open_url", "create_calendar_event", "start_call", "play_video"}
 
 def _is_confirmed_action_success(result: str) -> bool:
     """Uniform marker check, not a per-tool wording guess: an ACTION_TOOLS
@@ -9227,42 +9432,86 @@ def _is_confirmed_action_success(result: str) -> bool:
 # the whole turn, never giving the model a further round to issue the
 # second one. Detected here, data-level (CLAUDE.md rule 8), before the
 # short-circuit decision below ever runs.
-_TOOL_VERB_RE = re.compile(
-    r"\b(?:open|play|search|write|add|create|send|remind|set|queue|call|"
-    r"draft|read|snip)\b", re.IGNORECASE)
-# Deliberately NOT a second, independent trigger on its own (the ticket's
-# and|then|also|after that|plus|& join-word list): a real existing test,
-# test_play_music_per_turn_cap, sends "play money trees then something
-# else" and asserts that turn stays a SINGLE tool call/API round (the
-# second play_music is capped, not compound) — "then" alone would wrongly
-# flag that as compound and break a passing regression. Two-or-more
-# recognized tool verbs is what actually distinguishes "two intents" from
-# an ordinary sentence that happens to contain a connector word (a song
-# title, a search phrase), and every VERIFY case in the ticket already
-# has two such verbs, so the join-word list is folded into (implied by)
-# this single check rather than kept as a separate OR-branch.
+# STRUCTURAL COMPOUND DETECTION (verb-agnostic — see the ticket that
+# replaced the original verb-counting design): the original
+# _compound_intent_count counted recognized tool-verb hits
+# (open|play|search|...). That's a whitelist, and whitelists are always
+# incomplete — the reported bug's own input, "bring up a discussion on
+# youtube about feminism, play the video", undercounted to 1 because
+# "bring up" matched no verb in the list, only "play" did. That single
+# miscount silently disabled BOTH the short-circuit guard and the v9.96
+# clause-diff re-entry (both used to gate on the verb-derived compound
+# flag) — the second clause never got a further round, not because the
+# model chose to skip it, but because detection never saw two intents at
+# all. The fix segments the message FIRST, with no verb recognition
+# involved, and derives everything else from segment count:
+#   1. split on and/then/also/plus/after-that, commas, and semicolons —
+#      the same shape a player actually writes multi-part requests in;
+#   2. drop segments that carry no content of their own beyond a small,
+#      closed set of function/placeholder words (pronouns, articles,
+#      "something"/"else"/etc) — this is what keeps "play money trees
+#      then something else" a SINGLE intent ("something else" is the
+#      trailing object of "play", not an independent second clause), and
+#      it is categorically different from a verb whitelist: it never
+#      needs to recognize an action word to work, so "fire up spotify",
+#      "load my playlist", "throw on some jazz" all segment correctly
+#      with zero additions to any list.
+_COMPOUND_CLAUSE_SPLIT_RE = re.compile(
+    r"\b(?:and then|and also|and|then|also|after that|plus)\b|[,;]\s*", re.IGNORECASE)
+_COMPOUND_SEGMENT_FILLER_WORDS = {
+    "a", "an", "the", "it", "that", "this", "them", "those", "these",
+    "else", "too", "just", "to", "for", "of", "and", "or", "but",
+    "some", "any", "something", "anything", "stuff", "thing", "things",
+}
+
+def _segment_has_content(segment: str) -> bool:
+    """True if the segment carries at least one word outside the closed
+    filler set above — a genericity/function-word check, not an
+    action-verb check, so it never needs to "know" any particular verb."""
+    words = re.findall(r"[a-z']+", segment.lower())
+    return any(w not in _COMPOUND_SEGMENT_FILLER_WORDS for w in words)
+
+def _split_compound_clauses(text: str) -> list:
+    """The player's own message, split on and/then/also/plus/after-that,
+    commas, and semicolons, then filtered to segments with real content
+    of their own — 'set a reminder in 10 minutes and play kendrick' ->
+    ['set a reminder in 10 minutes', 'play kendrick']; 'bring up X on
+    youtube, play the video' -> ['bring up X on youtube', 'play the
+    video'] (comma alone splits it — no and/then needed); 'play money
+    trees then something else' -> ['play money trees'] only (the second
+    segment is pure filler, so it's dropped rather than counted as a
+    second intent)."""
+    parts = _COMPOUND_CLAUSE_SPLIT_RE.split(text or "")
+    segments = [p.strip() for p in parts if p.strip()]
+    return [s for s in segments if _segment_has_content(s)]
+
 def _compound_intent_count(text: str) -> int:
-    """Number of distinct imperative tool-verb hits in one message —
-    >=2 means COMPOUND (two action intents in one turn)."""
-    return len(_TOOL_VERB_RE.findall(text or ""))
+    """Number of structural clauses in one message — >=2 means COMPOUND
+    (two action intents in one turn). See _split_compound_clauses for
+    the verb-agnostic segmentation this counts."""
+    return len(_split_compound_clauses(text))
 
 def _is_compound_request(text: str) -> bool:
     return _compound_intent_count(text) >= 2
 
-# COMPOUND CLAUSE TRACKING (structural re-entry — see the round loop's
-# own use of these below): splits the player's own compound message
-# into clauses on the SAME connector words _reminder_clause already
-# isolates around (reused, not duplicated), and maps each clause to the
-# tool(s) it plausibly names via _TOOL_VERB_RE's own verb set. This is
-# what lets the round loop DETECT, after the model naturally stops
-# calling tools, whether a clause was never attempted at all — a
-# deterministic diff against turn_tool_calls, never a text-pattern
-# match on the model's own phrasing (a "shall I..." deferral, silence,
-# or any other reason the model stopped short all show up identically
-# here: the clause's expected tool never ran).
+# CLAUSE -> EXPECTED TOOL (best-effort, NOT what drives compound
+# detection above): _TOOL_VERB_RE/_CLAUSE_VERB_TOOL_MAP still recognize a
+# closed set of known verbs to give the re-entry diff below a SPECIFIC,
+# order-independent match ("set a reminder ... and play kendrick" ->
+# clause 1 needs set_reminder/create_calendar_event, clause 2 needs
+# play_music/media_control/play_video, regardless of which one the model
+# actually called first). This is a real, still-needed remaining caller
+# of _TOOL_VERB_RE (requirement: report every caller and whether it
+# still needs verb-gating) — but it is no longer load-bearing for
+# detecting COMPOUND-ness itself, only for naming which tool a clause
+# with a KNOWN verb expects; _unaddressed_compound_clauses below has its
+# own verb-agnostic fallback for a clause whose verb isn't in this map.
+_TOOL_VERB_RE = re.compile(
+    r"\b(?:open|play|search|write|add|create|send|remind|set|queue|call|"
+    r"draft|read|snip)\b", re.IGNORECASE)
 _CLAUSE_VERB_TOOL_MAP = {
     "open": {"open_app", "open_url"},
-    "play": {"play_music", "media_control"},
+    "play": {"play_music", "media_control", "play_video"},
     "search": {"search_web", "web_answers"},
     "write": {"create_document"},
     "add": {"remember_fact", "add_contact"},
@@ -9279,35 +9528,54 @@ _CLAUSE_VERB_TOOL_MAP = {
     # never gets flagged (nothing deterministic to check it against).
 }
 
-def _split_compound_clauses(text: str) -> list:
-    """The player's own compound message, split on the SAME connector
-    words _reminder_clause already isolates around — 'set a reminder in
-    10 minutes and play kendrick' -> ['set a reminder in 10 minutes',
-    'play kendrick']."""
-    parts = _REMINDER_CLAUSE_SPLIT_RE.split(text or "")
-    return [p.strip() for p in parts if p.strip()]
-
 def _clause_expected_tools(clause: str) -> set:
     """Union of plausible tool names for every recognized verb in this
     clause — deliberately permissive (one verb can map to several
     tools, e.g. 'set' -> reminder or calendar event) since this only
     ever answers 'was ANYTHING matching this clause even attempted',
-    never which exact tool was the intended one."""
+    never which exact tool was the intended one. Empty when the clause's
+    verb isn't in the closed map above (e.g. an unknown action word) —
+    _unaddressed_compound_clauses falls back to a coarser, still
+    verb-agnostic check for exactly that case, it never just excludes it."""
     expected = set()
     for verb in _TOOL_VERB_RE.findall(clause or ""):
         expected |= _CLAUSE_VERB_TOOL_MAP.get(verb.lower(), set())
     return expected
 
 def _unaddressed_compound_clauses(user_visible: str, turn_tool_calls: list) -> list:
-    """Parsed clauses whose expected-tool set is non-empty (a real,
-    checkable expectation) but shares NOTHING with what this turn's
-    tools actually were — a clause with no recognized verb, or one
-    (like a bare "snip") with no tool mapping at all, is never flagged,
-    since there's nothing deterministic to hold it to."""
-    executed = {name for name, _ in turn_tool_calls}
+    """Structural clauses (see _split_compound_clauses) not yet covered
+    by this turn's genuine tool calls. A clause with a RECOGNIZED verb
+    gets a specific, order-independent check: its expected-tool set must
+    intersect what actually ran. A clause whose verb ISN'T recognized
+    (previously always excluded here — the exact way an unknown-verb
+    clause like "fire up spotify" could vanish with zero trace) falls
+    back to a coarse rule gated on REAL EXECUTION STATE, never a guess:
+    only once this turn has ALREADY produced at least one genuine tool
+    call — concrete proof the message needed tools at all — and the
+    call count hasn't caught up with the clause count. A message that
+    produced ZERO tool calls all turn is never treated as having a
+    dropped action, no matter how many comma-joined clauses it segments
+    into — segmentation alone can't tell an analytical question ("why
+    does X happen, compare with Y") from a real two-part command, and
+    without a single confirmed tool call there is no evidence to justify
+    inventing one. This is why the short-circuit guard (which only ever
+    costs an EXTRA round on a heuristic miss) carries the real weight of
+    "give an unrecognized verb its own round" — this function only ever
+    forces a re-entry once execution has already proven the turn is
+    action-shaped."""
     clauses = _split_compound_clauses(user_visible)
-    return [c for c in clauses
-            if _clause_expected_tools(c) and not (_clause_expected_tools(c) & executed)]
+    if len(clauses) < 2:
+        return []
+    executed = {name for name, _ in turn_tool_calls}
+    unaddressed = []
+    for c in clauses:
+        expected = _clause_expected_tools(c)
+        if expected:
+            if not (expected & executed):
+                unaddressed.append(c)
+        elif turn_tool_calls and len(turn_tool_calls) < len(clauses):
+            unaddressed.append(c)
+    return unaddressed
 
 # Bounds the tool loop for a compound turn now that it's no longer cut
 # short by the (suppressed) action short-circuit — MAX_TOOL_ROUNDS alone
@@ -10314,7 +10582,17 @@ interrupt, not merely hiding the UI."""
                 # ONE forced extra round, re-sending its OWN verbatim
                 # text from the player's message (never a generic "yes
                 # go ahead" nudge). Hard-capped at one re-entry per turn.
-                if _turn_is_compound and not _compound_reentry_used:
+                # GATES ON UNCONSUMED SEGMENTS, not on _turn_is_compound
+                # (STRUCTURAL COMPOUND DETECTION ticket): the compound
+                # flag used to be a prerequisite here, but it's derived
+                # from the SAME segmentation _unaddressed_compound_clauses
+                # already runs internally (and that function already
+                # returns [] outright for a single-clause message — see
+                # its own docstring), so gating on it a second time here
+                # was redundant and, before the segmentation fix, was the
+                # thing silently disabling this whole mechanism whenever
+                # verb-counting undercounted a genuine two-intent message.
+                if not _compound_reentry_used:
                     unaddressed = _unaddressed_compound_clauses(user_visible, turn_tool_calls)
                     if unaddressed:
                         _compound_reentry_used = True
@@ -10331,7 +10609,7 @@ interrupt, not merely hiding the UI."""
                 # claimed as done.
                 still_unaddressed = (
                     _unaddressed_compound_clauses(user_visible, turn_tool_calls)
-                    if _turn_is_compound and _compound_reentry_used else [])
+                    if _compound_reentry_used else [])
                 if still_unaddressed:
                     print(f"[Kogane] compound: {len(still_unaddressed)} clause(s) "
                           f"still unaddressed after the one re-entry — reporting "
@@ -14563,12 +14841,26 @@ class KoganeWindow(QWidget):
             self._dispatch_latest_video_fastpath(text, latest_video_name)
             return
 
+        retarget_query = _match_retarget_youtube_fastpath(text)
+        if (retarget_query is not None and self._attachment is None
+                and not self._last_vision_b64):
+            print(f"[Kogane] fast-path: retarget_youtube({retarget_query!r})", flush=True)
+            self._dispatch_play_video_fastpath(text, retarget_query)
+            return
+
         site_search = _match_site_search_fastpath(text)
         if (site_search is not None and self._attachment is None
                 and not self._last_vision_b64):
             site_key, query = site_search
             print(f"[Kogane] fast-path: site_search({site_key!r}, {query!r})", flush=True)
             self._dispatch_site_search_fastpath(text, site_key, query)
+            return
+
+        play_video_query = _match_play_video_fastpath(text)
+        if (play_video_query is not None and self._attachment is None
+                and not self._last_vision_b64):
+            print(f"[Kogane] fast-path: play_video({play_video_query!r})", flush=True)
+            self._dispatch_play_video_fastpath(text, play_video_query)
             return
 
         play_query = _match_play_music_fastpath(text)
@@ -14879,12 +15171,38 @@ class KoganeWindow(QWidget):
             parsed = parse_music_intent(text)
             print(f"[Kogane] music intent: kind={parsed['kind']} "
                   f"query={parsed['query']!r} (path=fast)", flush=True)
+            _remember_play_query(parsed["query"])
             result = tool_play_music(parsed["query"], parsed["kind"], status_cb)
             # OK-STRIP: see _dispatch_refresh_apps_fastpath's note — this is
             # the EXACT reported bug's own dispatch site ("Play Asake" -> a
             # raw "OK: " prefix on screen).
             return _finalize_turn_reply(_strip_ok(result), text, [], [],
                                          turn_tool_calls=[("play_music", result)],
+                                         path="fastpath", raw_for_log=result)
+
+        self._run_async(fn, self._on_reply, self._on_error)
+
+    def _dispatch_play_video_fastpath(self, text: str, query: str):
+        """Zero-model-call path for 'play <query with a video signal>'
+        and the 'on youtube' retarget follow-up (YOUTUBE PLAY-VIDEO
+        ticket, FIX A/B) — mirrors _dispatch_play_music_fastpath's own
+        bookkeeping exactly, just calling play_video instead."""
+        global _active_conv_id, _active_conv_summary
+        if _active_conv_id is None:
+            _active_conv_id = db_new_conversation(_make_title(text))
+            _active_conv_summary = ""
+        db_append("user", text)
+        self._add_message("user", text)
+        self._set_thinking(True)
+        _reset_turn_facts("fast-path")
+
+        def fn(status_cb, reminder_cb, chunk_cb):
+            conversation_history.append({"role": "user", "content": text})
+            print(f"[Kogane] video intent: query={query!r} (path=fast)", flush=True)
+            _remember_play_query(query)
+            result = tool_play_video(query)
+            return _finalize_turn_reply(_strip_ok(result), text, [], [],
+                                         turn_tool_calls=[("play_video", result)],
                                          path="fastpath", raw_for_log=result)
 
         self._run_async(fn, self._on_reply, self._on_error)
