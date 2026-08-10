@@ -4,7 +4,7 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
-- **v10.05** · `PENDING` · EMAIL DRAFT WITHOUT A RECIPIENT (reported bug:
+- **v10.05** · `5b34227` · EMAIL DRAFT WITHOUT A RECIPIENT (reported bug:
   compose_email couldn't write a draft at all without an address — "write
   an email to a hiring manager..." got "Never attempted", "do it" asked
   for the address again, "just write it, ill send it myself" still
