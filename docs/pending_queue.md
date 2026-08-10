@@ -5,6 +5,16 @@
 Surfaced by actually using Kogane, not by re-reading old tickets. Newest
 first.
 
+0. UNBUDGETED CLARIFY ASKS (found while fixing v10.05's email draft-only
+   bug): compose_email's own no-match ask used to call _request_clarify
+   unconditionally, with no _clarify_budget_exhausted check, so it could
+   ask the identical question forever — now fixed, wired to the same
+   budget set_reminder/start_call already respect. The SAME gap still
+   exists in two other callers, not fixed this session (kept scoped to
+   email): start_call's "which app" ask (tool_start_call, the `if not
+   chosen: return _request_clarify(...)` branch) and site_search's
+   "search for what?" ask (both call sites). Neither has a reported user
+   complaint yet, but both can theoretically loop the same way.
 1. ClarifyChoice: wire the remaining ambiguous-result tools. The widget
    + structural trigger (ToolAmbiguous type, round-loop isinstance()
    check, ClarifyChoice picker, resolved-alias cache written only by a

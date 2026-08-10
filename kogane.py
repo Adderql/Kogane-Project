@@ -131,7 +131,7 @@ from kogane_animation import (
 )
 
 # ── CONFIG ────────────────────────────────────────────────────────────
-BUILD_TAG    = "v10.04 2026-08-06"
+BUILD_TAG    = "v10.05 2026-08-10"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 HOTKEY       = "ctrl+space"
 HOTKEY_SNIP  = "ctrl+shift+s"
@@ -370,7 +370,15 @@ only ever comes from the player's own confirm click. Email requests route to \
 compose_email by default — it opens the player's own mail app pre-filled so THEY \
 send it. If GMAIL_ADDRESS is not configured, compose_email is the only email path \
 available. If it is configured, prefer send_email when the player explicitly says \
-"send", and use compose_email when they say "draft" or "write" instead. When writing \
+"send", and use compose_email when they say "draft" or "write" instead. compose_email \
+never needs a recipient to write the draft — call it right away with "to" left blank \
+if none is known yet; "write me an email", "draft an email", "just write it", and \
+"I'll send it myself" all mean write the text now, never ask for an address first. \
+Only ask for an address when the player wants it actually opened and named someone \
+specific that didn't resolve. When compose_email returns draft text without opening \
+anything (no recipient yet), relay the Subject and the FULL body back to the player \
+verbatim in your reply, not a summary of it — they need to read and copy the actual \
+words, so "the draft has been created" alone is never enough. When writing \
 an email body, greet the recipient by name ONLY if the player actually gave you that \
 name — otherwise open with "Hello," or "Hi there,". Never invent a name from the \
 email address itself. When the \
@@ -6586,12 +6594,26 @@ def tool_compose_email(to: str, subject: str, body: str, provider: str = "defaul
     resumed answer — if the now-valid address resolves and that name
     isn't already a saved contact, it's offered for saving ("Saved
     Leah's email for next time"), never silently, only on a real
-    supplied value."""
+    supplied value.
+
+    DRAFT-ONLY / NO-RECIPIENT-BLOCK (the reported bug — "write an email
+    to a hiring manager..." never produced a draft because the tool
+    refused to run at all without an address, and the player's refusal
+    to supply one just re-triggered the same question): an empty `to`
+    is not an error. Drafting the subject/body needs no recipient at
+    all, so it's returned directly, unopened, with no ask and nothing
+    armed in _pending_clarify. A recipient is only required at the
+    point of actually opening the draft in a mail app — that's the
+    branch below, unchanged, for when the player DID name someone
+    specific and it just didn't resolve."""
     to = to.strip()
     subject = subject.strip()
     body = _neutralize_invented_greeting(body.strip())
+    draft_text = f"Subject: {subject}\n\n{body}"
     if not to:
-        return "A recipient is required to compose an email."
+        return (f"Here's the draft:\n\n{draft_text}\n\n"
+                 "Give me a recipient (or say 'use gmail') and I'll open it in "
+                 "your mail app.")
     save_note = ""
     assumption_note = ""
     if not _EMAIL_ADDRESS_RE.match(to):
@@ -6620,7 +6642,28 @@ def tool_compose_email(to: str, subject: str, body: str, provider: str = "defaul
             to = chosen["email"]
             assumption_note = f" (assuming {chosen['name']})"
         else:
+            # DECLINED-PARAM-IS-TERMINAL (the reported bug's own repro:
+            # "do it" asked again, "just write it, ill send it myself"
+            # still never drafted): wired to the SAME per-conversation
+            # clarify budget set_reminder/start_call already respect
+            # (_clarify_budget_exhausted) — this branch used to call
+            # _request_clarify unconditionally, so a name that never
+            # resolves (or a player declining to give one) re-asked the
+            # identical question forever. Once the budget's spent, never
+            # a third ask — falls back to the same draft-only text an
+            # empty `to` gets, never a dropped request. No refusal-phrase
+            # keyword list needed (rule 11): a second failed attempt at
+            # resolving the SAME kind of param is terminal regardless of
+            # what the player's words were.
             ask_name = original_name or to
+            if _clarify_budget_exhausted(_active_conv_id):
+                print(f"[Kogane] compose_email: clarify budget spent — "
+                      f"drafting without a recipient instead of asking again "
+                      f"for {ask_name!r}", flush=True)
+                return (f"Here's the draft:\n\n{draft_text}\n\n"
+                        f"I still don't have a valid email address for "
+                        f"'{ask_name}' — give me one and I'll open it in your "
+                        f"mail app.")
             return _request_clarify(
                 "compose_email", "to",
                 f"I need the full email address for {ask_name.title()} so I "
@@ -7826,18 +7869,26 @@ TOOL_SPECS = [
             "required": ["to", "subject", "body"]}}},
     {"type": "function", "function": {
         "name": "compose_email",
-        "description": "Open the player's default mail app with a new email pre-filled "
-                        "(recipient, subject, body) so they can review and send it "
-                        "themselves. Never sends anything — only opens a draft. Use "
-                        "this when the player asks to draft/write an email, or when "
-                        "Gmail sending isn't configured. The recipient MUST be a full "
-                        "email address (name@domain.tld) — if the player only gave a "
-                        "partial address or a bare name, ask for the real address "
-                        "instead of guessing one. If a previous call to this tool just "
-                        "returned and the player then says 'use gmail', call it again "
-                        "with the SAME to/subject/body and provider='gmail'.",
+        "description": "Write an email's subject and body and show them directly — call "
+                        "this right away for 'write me an email'/'draft an email'/'just "
+                        "write it'/'I'll send it myself', even with NO recipient known "
+                        "yet. Leave 'to' blank in that case — never delay the call to ask "
+                        "for an address first, and never refuse to call this tool just "
+                        "because you don't have one. When a recipient IS known (or "
+                        "resolves from a saved contact), it additionally opens the "
+                        "player's default mail app pre-filled so they can review and send "
+                        "it themselves — never sends anything itself. The recipient MUST "
+                        "be a full email address (name@domain.tld) — if the player named "
+                        "someone specific but only gave a partial address or an "
+                        "unresolvable name, ask for the real address (that's only needed "
+                        "to OPEN the draft, not to write it). If a previous call to this "
+                        "tool just returned and the player then says 'use gmail' or gives "
+                        "an address, call it again with the SAME subject/body and the new "
+                        "to/provider='gmail'.",
         "parameters": {"type": "object", "properties": {
-            "to": {"type": "string", "description": "Recipient email address"},
+            "to": {"type": "string", "description": "Recipient email address, if known. "
+                                                      "Leave blank to just draft the text "
+                                                      "with no address required."},
             "subject": {"type": "string"},
             "body": {"type": "string"},
             "provider": {"type": "string", "enum": ["default", "gmail"], "default": "default",
@@ -7845,7 +7896,7 @@ TOOL_SPECS = [
                                         "instead of the desktop mail app — only use this "
                                         "when the player explicitly says 'use gmail' after "
                                         "the default path."}},
-            "required": ["to", "subject", "body"]}}},
+            "required": ["subject", "body"]}}},
     {"type": "function", "function": {
         "name": "start_with_windows",
         "description": "Create a Startup-folder shortcut so Kogane launches automatically when the player signs in to Windows. Use when the player asks Kogane to always run, start automatically, or start with Windows.",
@@ -9518,7 +9569,7 @@ _CLAUSE_VERB_TOOL_MAP = {
     "open": {"open_app", "open_url"},
     "play": {"play_music", "media_control", "play_video"},
     "search": {"search_web", "web_answers"},
-    "write": {"create_document"},
+    "write": {"create_document", "compose_email"},
     "add": {"remember_fact", "add_contact"},
     "create": {"create_document", "create_calendar_event"},
     "send": {"send_email", "compose_email"},

@@ -8081,12 +8081,18 @@ def test_compose_email_address_validation(kogane):
     failures = []
     orig_startfile = kogane.os.startfile
     orig_db_path = kogane.DB_PATH
+    orig_clarify_budget = dict(kogane._clarify_asks_by_conv)
     tmp_dir = tempfile.mkdtemp(prefix="kogane_test_compose_email_")
     kogane.DB_PATH = kogane.os.path.join(tmp_dir, "test.db")
     kogane._db_init()
     opened = []
     kogane.os.startfile = lambda target: opened.append(target)
     try:
+        # Each probe below is an INDEPENDENT address, not a repeated ask
+        # within one player conversation, so the clarify budget (DECLINED-
+        # PARAM-IS-TERMINAL) is reset between them — a real conversation
+        # would only ever see one bad address at a time.
+        kogane._clarify_asks_by_conv = {}
         result = kogane.tool_compose_email("gergeobrown.ca", "Hi", "Dear Gergé, ...")
         if "[NEED_PARAM:compose_email:to]" not in result:
             failures.append(f"invalid address should get the honest need-param "
@@ -8097,6 +8103,7 @@ def test_compose_email_address_validation(kogane):
         kogane._pending_clarify = None   # each probe below is independent
 
         for bad in ("noatsign.com", "missing@domain", "@nodotafter.com", "spaces in@it.com"):
+            kogane._clarify_asks_by_conv = {}
             r = kogane.tool_compose_email(bad, "Hi", "body")
             if "[NEED_PARAM:compose_email:to]" not in r:
                 failures.append(f"{bad!r} should be rejected, got {r!r}")
@@ -8109,6 +8116,7 @@ def test_compose_email_address_validation(kogane):
         kogane.os.startfile = orig_startfile
         kogane.DB_PATH = orig_db_path
         kogane._pending_clarify = None
+        kogane._clarify_asks_by_conv = orig_clarify_budget
         shutil.rmtree(tmp_dir, ignore_errors=True)
     return (not failures, "; ".join(failures))
 
@@ -8126,6 +8134,8 @@ def test_compose_email_contact_lookup_round_trip(kogane):
     failures = []
     orig_startfile = kogane.os.startfile
     orig_db_path = kogane.DB_PATH
+    orig_clarify_budget = dict(kogane._clarify_asks_by_conv)
+    kogane._clarify_asks_by_conv = {}
     tmp_dir = tempfile.mkdtemp(prefix="kogane_test_compose_email_rt_")
     kogane.DB_PATH = os.path.join(tmp_dir, "test.db")
     kogane._db_init()
@@ -8173,6 +8183,7 @@ def test_compose_email_contact_lookup_round_trip(kogane):
         kogane.os.startfile = orig_startfile
         kogane.DB_PATH = orig_db_path
         kogane._pending_clarify = None
+        kogane._clarify_asks_by_conv = orig_clarify_budget
         shutil.rmtree(tmp_dir, ignore_errors=True)
     return (not failures, "; ".join(failures))
 
@@ -8299,6 +8310,96 @@ def test_compose_email_gmail_fallback(kogane):
     return (not failures, "; ".join(failures))
 
 
+def test_compose_email_draft_only_no_recipient(kogane):
+    """DRAFT-ONLY / NO-RECIPIENT-BLOCK ticket — the reported bug: "write
+    an email to a hiring manager saying you will be available next
+    wednesday aug 12" never produced a draft because the tool refused to
+    run at all without an address, and a subsequent refusal to supply
+    one ("just write it, ill send it myself") just re-triggered the same
+    clarify question forever. An empty `to` must now always draft
+    directly — subject/body shown in the result, nothing opened, nothing
+    armed in _pending_clarify, no [NEED_PARAM] tag, ever. The OTHER
+    branch — the player DID name someone specific and it just didn't
+    resolve — still asks ONCE, same as before; DECLINED-PARAM-IS-TERMINAL
+    covers what happens on a second failed attempt (see below)."""
+    failures = []
+    orig_startfile = kogane.os.startfile
+    orig_db_path = kogane.DB_PATH
+    orig_clarify_budget = dict(kogane._clarify_asks_by_conv)
+    orig_active = kogane._active_conv_id
+    tmp_dir = tempfile.mkdtemp(prefix="kogane_test_compose_email_draft_")
+    kogane.DB_PATH = kogane.os.path.join(tmp_dir, "test.db")
+    kogane._db_init()
+    kogane._active_conv_id = "compose-email-draft-only-test"
+    kogane._clarify_asks_by_conv = {}
+    opened = []
+    kogane.os.startfile = lambda target: opened.append(target)
+    try:
+        result = kogane.tool_compose_email(
+            "", "Availability", "I'll be available next Wednesday, Aug 12.")
+        if "[NEED_PARAM" in result:
+            failures.append(f"an empty recipient must never trigger a clarify ask, "
+                             f"got {result!r}")
+        if opened:
+            failures.append(f"a draft-only call must never open anything, opened={opened}")
+        if "Subject: Availability" not in result:
+            failures.append(f"expected the subject in the draft text, got {result!r}")
+        if "I'll be available next Wednesday, Aug 12." not in result:
+            failures.append(f"expected the body in the draft text, got {result!r}")
+        if kogane._pending_clarify is not None:
+            failures.append("draft-only must never arm _pending_clarify")
+
+        # A recipient the player DID name that's unresolvable still asks
+        # ONCE — this first ask is deliberately unchanged by this ticket.
+        kogane._pending_clarify = None
+        asked = kogane.tool_compose_email("nobody-saved-by-this-name", "Hi", "body")
+        if "[NEED_PARAM:compose_email:to]" not in asked:
+            failures.append(f"an unresolvable NAMED recipient should still clarify "
+                             f"on the first attempt, got {asked!r}")
+
+        # DECLINED-PARAM-IS-TERMINAL: once the per-conversation clarify
+        # budget is spent (same budget set_reminder/start_call already
+        # respect) — whether the player explicitly declined ("just write
+        # it, I'll send it myself") or just said something that still
+        # doesn't resolve ("do it") is indistinguishable, and doesn't
+        # need to be — a further unresolved attempt must never ask
+        # again. It drafts instead, never a silent no-op.
+        kogane._pending_clarify = None
+        kogane._clarify_asks_by_conv = {"compose-email-draft-only-test": kogane._CLARIFY_BUDGET_MAX}
+        declined = kogane.tool_compose_email("still-not-a-contact", "Hi", "body two")
+        if "[NEED_PARAM" in declined:
+            failures.append(f"a second unresolved attempt must not re-ask, "
+                             f"got {declined!r}")
+        if "Subject: Hi" not in declined or "body two" not in declined:
+            failures.append(f"expected the draft text once the budget is spent, "
+                             f"got {declined!r}")
+        if opened:
+            failures.append(f"a budget-exhausted fallback must never open anything, "
+                             f"opened={opened}")
+
+        # The compound clause-diff must recognize "write" as a compose_email
+        # verb too, not just create_document — otherwise a genuine
+        # compose_email call still gets falsely flagged unaddressed.
+        expected = kogane._CLAUSE_VERB_TOOL_MAP.get("write", set())
+        if "compose_email" not in expected:
+            failures.append(f'"write" must map to compose_email too, got {expected!r}')
+        unaddressed = kogane._unaddressed_compound_clauses(
+            "hey, write an email to a hiring manager saying I'm available",
+            [("compose_email", "Here's the draft: ...")])
+        email_clause_flagged = any("write an email" in c for c in unaddressed)
+        if email_clause_flagged:
+            failures.append(f"a real compose_email call must not be flagged "
+                             f"unaddressed for a 'write' clause, got {unaddressed!r}")
+    finally:
+        kogane.os.startfile = orig_startfile
+        kogane.DB_PATH = orig_db_path
+        kogane._pending_clarify = None
+        kogane._clarify_asks_by_conv = orig_clarify_budget
+        kogane._active_conv_id = orig_active
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return (not failures, "; ".join(failures))
+
+
 def test_compose_email_hardening(kogane):
     checks = [
         ("address-validation", test_compose_email_address_validation(kogane)),
@@ -8307,6 +8408,7 @@ def test_compose_email_hardening(kogane):
         ("gmail-fallback", test_compose_email_gmail_fallback(kogane)),
         ("contact-lookup round trip (clarify -> answer -> save-note -> "
          "re-resolve)", test_compose_email_contact_lookup_round_trip(kogane)),
+        ("draft-only, no recipient required", test_compose_email_draft_only_no_recipient(kogane)),
     ]
     failures = [f"{name}: {detail}" for name, (ok, detail) in checks if not ok]
     return (not failures, "; ".join(failures))

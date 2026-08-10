@@ -4,6 +4,41 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
+- **v10.05** · `PENDING` · EMAIL DRAFT WITHOUT A RECIPIENT (reported bug:
+  compose_email couldn't write a draft at all without an address — "write
+  an email to a hiring manager..." got "Never attempted", "do it" asked
+  for the address again, "just write it, ill send it myself" still
+  produced nothing). Root causes: compose_email's schema required `to`
+  and its own description told the model to ask instead of guess, so the
+  model never called the tool at all when no address was known; separately,
+  `_CLAUSE_VERB_TOOL_MAP["write"]` only mapped to create_document, never
+  compose_email, so even a genuine compose_email call on a "write an
+  email..." clause could be falsely flagged unaddressed by the compound
+  clause-diff and turned into a synthetic "Never attempted" entry. FIX:
+  `to` is no longer required — an empty/unresolved recipient now always
+  returns the drafted Subject+body directly (shown in the transcript,
+  ready to copy), never blocks, never opens anything; a recipient is
+  required only at the point of actually opening the mail app. The
+  existing ask-for-address flow for a NAMED-but-unresolvable recipient
+  (a real name/address the player gave that just doesn't resolve) is
+  unchanged for its first ask, but is now wired to the SAME per-
+  conversation clarify budget set_reminder/start_call already respect —
+  previously that branch called _request_clarify unconditionally with no
+  budget check, so it could ask the identical question forever; once the
+  budget's spent it falls back to the draft-only text instead of
+  re-asking, no refusal-keyword detection needed (rule 11) since a second
+  failed resolution is terminal regardless of what the player said. Added
+  "write" to `_CLAUSE_VERB_TOOL_MAP`'s compose_email set. SYSTEM_PROMPT
+  and the tool's own schema description updated so the model calls
+  compose_email immediately with a blank `to` for write/draft/"just
+  write it" phrasing, and relays the actual Subject+body back verbatim
+  instead of a "draft created" summary — confirmed live: the model now
+  calls compose_email(to="") on the first round and echoes the full
+  drafted text, zero questions asked; a genuine send_email request still
+  requires a recipient and still routes through the P3 confirm gate,
+  unaffected. Other `_request_clarify` callers with the same missing-
+  budget-check gap, reported but NOT fixed this session (kept scoped to
+  email): start_call's app-picker ask, site_search's query ask.
 - **v10.04** · `63e66f7` · ClarifyChoice: a structural, type-level
   ambiguous-result contract (ToolAmbiguous) distinct from the existing
   text-tag CONFIRM/NEED_PARAM mechanism — a tool whose confidence rule
