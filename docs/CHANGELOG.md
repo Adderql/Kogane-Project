@@ -4,6 +4,23 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
+- **v10.06.1** · `PENDING` · FIX B THRESHOLD HARDENED (review finding on
+  v10.06's own _clause_satisfied_by_result: the ANY-shared-word rescue
+  was itself a false-positive risk — "open spotify" and "open my
+  spotify playlist doc" share 'spotify', but the second clause also
+  names 'playlist', content the executed open_app(spotify) result never
+  confirms, so a single shared word would have silently rescued a
+  genuinely distinct, dropped action — worse than the extra honest
+  report rule 12 requires on doubt). Threshold changed from "any
+  overlap" to FULL COVERAGE: the clause's entire distinctive-word set
+  must be a subset of the confirmed result's words, not just intersect
+  it. A single-distinctive-word clause ("open it in my gmail" -> just
+  'gmail') is still rescued outright once that word is confirmed —
+  v10.06's own repro case is unaffected — but a clause naming multiple
+  things is only rescued if the result confirms all of them. New test
+  (`test_clause_satisfied_by_result_rejects_partial_overlap`) proves
+  both directions live: the partial-overlap false positive is gone, and
+  the original full-coverage rescue still fires.
 - **v10.06** · `f1cd987` · CONFIRMED-A-DOUBLE-FAILURE (reported bug: right
   after a draft, "ok ill send t to aweegbuna@gmail.com, open it in my
   gmail" opened Gmail compose fully populated — a genuine SUCCESS — but

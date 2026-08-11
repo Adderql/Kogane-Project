@@ -131,7 +131,7 @@ from kogane_animation import (
 )
 
 # ── CONFIG ────────────────────────────────────────────────────────────
-BUILD_TAG    = "v10.06 2026-08-10"
+BUILD_TAG    = "v10.06.1 2026-08-10"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 HOTKEY       = "ctrl+space"
 HOTKEY_SNIP  = "ctrl+shift+s"
@@ -9620,13 +9620,30 @@ def _clause_satisfied_by_result(clause: str, turn_tool_calls: list) -> bool:
     compose_email to "open"'s set) — that's a blanket rule with no
     relation to what actually ran, and would just as happily "satisfy" a
     genuinely-dropped, unrelated "open spotify" clause with a same-turn
-    email call. Instead this checks REAL evidence: a distinctive content
-    word (>=4 chars, not filler, not the clause's own recognized verb —
-    matching the verb trivially proves nothing) shared between the
-    clause and a CONFIRMED executed call's own result text. Requiring
-    _is_confirmed_action_success keeps this fail-safe per rule 12 — a
-    merely-attempted-but-failed call can never rescue a clause from
-    being honestly reported."""
+    email call. Instead this checks REAL evidence: distinctive content
+    words (>=4 chars, not filler, not the clause's own recognized verb —
+    matching the verb trivially proves nothing) drawn from the clause,
+    checked against a CONFIRMED executed call's own result text.
+
+    THRESHOLD — FULL COVERAGE, NOT ANY OVERLAP (tightened after review: a
+    false positive here silently drops a genuinely unaddressed clause,
+    which is WORSE than one extra honest "couldn't finish" report, so
+    per rule 12 this must fail toward reporting on any doubt). An
+    earlier version rescued on ANY single shared word, which is unsafe:
+    "open spotify" and "open my spotify playlist doc" both mention
+    'spotify', but the second clause also names 'playlist' — content
+    the executed open_app(spotify) result never confirms — a single
+    shared word would have wrongly rescued it, silently dropping a
+    distinct, never-attempted action. The rescue now requires the
+    clause's ENTIRE distinctive-word set to be a SUBSET of the result's
+    words — every distinctive thing the clause names must be confirmed,
+    not just one of them. A clause with only one distinctive word
+    ("open it in my gmail" -> just 'gmail') is still rescued outright
+    once that word is confirmed; a clause naming several things is only
+    rescued if the result confirms all of them. Requiring
+    _is_confirmed_action_success also keeps this fail-safe — a merely-
+    attempted-but-failed call can never rescue a clause from being
+    honestly reported."""
     verbs = {v.lower() for v in _TOOL_VERB_RE.findall(clause or "")}
     clause_words = {
         w for w in re.findall(r"[a-z']+", (clause or "").lower())
@@ -9644,7 +9661,7 @@ def _clause_satisfied_by_result(clause: str, turn_tool_calls: list) -> bool:
             if len(w) >= _SATISFACTION_OVERLAP_MIN_LEN
             and w not in _COMPOUND_SEGMENT_FILLER_WORDS
         }
-        if clause_words & result_words:
+        if clause_words <= result_words:
             return True
     return False
 

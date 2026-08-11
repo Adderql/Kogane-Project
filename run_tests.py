@@ -2360,6 +2360,52 @@ def test_clause_satisfied_by_result_rescue(kogane):
     return (not failures, "; ".join(failures))
 
 
+def test_clause_satisfied_by_result_rejects_partial_overlap(kogane):
+    """RULE 12 FAIL-SAFE, tightened threshold: a false positive here
+    silently drops a genuinely unaddressed clause — strictly worse than
+    one extra honest "couldn't finish" report — so the rescue must fail
+    toward REPORTING whenever a clause names anything the executed
+    result doesn't actually confirm. "open spotify" and "open my
+    spotify playlist doc" share the surface word 'spotify', but the
+    second clause ALSO names 'playlist' — content open_app(spotify)'s
+    own result never confirms — so it must still be reported as
+    unattempted; a single shared word is not enough evidence. Contrast
+    with a clause whose ONLY distinctive word IS fully confirmed
+    ('gmail'), which is still rescued outright — the bar is full
+    coverage of the clause's own content, not zero tolerance for
+    matching at all."""
+    failures = []
+    spotify_ok = f"{kogane._OK_PREFIX}Opened Spotify."
+    gmail_ok = f"{kogane._OK_PREFIX}Gmail compose is opening in your browser."
+
+    if kogane._clause_satisfied_by_result(
+            "open my spotify playlist doc", [("open_app", spotify_ok)]):
+        failures.append("a clause naming MORE than what the result confirms "
+                         "('playlist', on top of the shared 'spotify') must "
+                         "never be rescued by a partial word overlap alone")
+
+    if not kogane._clause_satisfied_by_result("open it in my gmail",
+                                                [("compose_email", gmail_ok)]):
+        failures.append("a clause whose ONE distinctive word is fully "
+                         "confirmed must still be rescued (the fix must not "
+                         "over-correct into never rescuing anything)")
+
+    # Full pipeline, not just the rescue in isolation: clause 2 uses a
+    # DIFFERENT verb ("read") than clause 1 ("open") so the PRIMARY
+    # expected-tool check — same verb, same tool set, a separate and
+    # pre-existing coarseness in _clause_expected_tools itself, out of
+    # scope here — doesn't mask what's actually being tested; only the
+    # rescue's own word-overlap decision determines the outcome.
+    unaddressed = kogane._unaddressed_compound_clauses(
+        "open spotify and read my spotify playlist doc",
+        [("open_app", spotify_ok)])
+    if not any("playlist doc" in c for c in unaddressed):
+        failures.append(f"a distinct, never-attempted second action sharing "
+                         f"only a surface word with the executed result must "
+                         f"still be reported as unattempted, got {unaddressed!r}")
+    return (not failures, "; ".join(failures))
+
+
 def test_progress_honesty_summary_never_wraps_ok_marker_in_failure(kogane):
     """FIX A's own required test: no string carrying the _OK_PREFIX
     marker may ever end up inside the "I couldn't finish this part:"
@@ -2791,6 +2837,8 @@ def test_compound_commands(kogane):
          "success, end-to-end", test_double_failure_report_gmail_clause_end_to_end(kogane)),
         ("FIX B: satisfaction-matching rescue for over-segmented clauses",
          test_clause_satisfied_by_result_rescue(kogane)),
+        ("FIX B fail-safe: partial word overlap never rescues a clause with "
+         "distinct unconfirmed content", test_clause_satisfied_by_result_rejects_partial_overlap(kogane)),
         ("FIX A: no OK-marked result ever ends up inside the couldn't-finish template",
          test_progress_honesty_summary_never_wraps_ok_marker_in_failure(kogane)),
         ("FIX C: a non-ACTION_TOOLS result is shown neutrally, never guessed as failure",
