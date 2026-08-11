@@ -4,7 +4,7 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
-- **v10.07** · `(pending)` · CLARIFYCHOICE PICKER NEVER RENDERED IN LIVE USE
+- **v10.07** · `ba30e49` · CLARIFYCHOICE PICKER NEVER RENDERED IN LIVE USE
   (reported bug: "open office" claimed success with no detail, "open
   studio" crashed to "Something went wrong. Try again.", "open code"
   fell back to the pre-ClarifyChoice text path suggesting "Node.Js and
