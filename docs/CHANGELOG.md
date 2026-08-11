@@ -4,7 +4,7 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
-- **v10.06** · `PENDING` · CONFIRMED-A-DOUBLE-FAILURE (reported bug: right
+- **v10.06** · `f1cd987` · CONFIRMED-A-DOUBLE-FAILURE (reported bug: right
   after a draft, "ok ill send t to aweegbuna@gmail.com, open it in my
   gmail" opened Gmail compose fully populated — a genuine SUCCESS — but
   replied "I couldn't finish this part: Gmail compose is opening in
