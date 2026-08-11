@@ -5,6 +5,18 @@
 Surfaced by actually using Kogane, not by re-reading old tickets. Newest
 first.
 
+-1. _clause_expected_tools SAME-VERB COARSENESS (found while reviewing
+    v10.06.1's satisfaction rescue): two clauses sharing a verb ("open X
+    and open Y") are conflated before the satisfaction rescue is even
+    reached — both map to the same tool set, so if the FIRST clause's
+    tool ran, the SECOND clause's primary expected-tool check already
+    sees a non-empty intersection and calls it satisfied, regardless of
+    whether it's actually a distinct, unattempted action. Worked around
+    in test_clause_satisfied_by_result_rejects_partial_overlap by giving
+    the second clause a different verb specifically so the primary
+    check wouldn't mask what was being tested — the REAL same-verb case
+    is still untested and probably still broken. Verify with "open
+    spotify and open my spotify playlist doc".
 0. UNBUDGETED CLARIFY ASKS (found while fixing v10.05's email draft-only
    bug): compose_email's own no-match ask used to call _request_clarify
    unconditionally, with no _clarify_budget_exhausted check, so it could
