@@ -131,7 +131,7 @@ from kogane_animation import (
 )
 
 # ── CONFIG ────────────────────────────────────────────────────────────
-BUILD_TAG    = "v10.05 2026-08-10"
+BUILD_TAG    = "v10.06 2026-08-10"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 HOTKEY       = "ctrl+space"
 HOTKEY_SNIP  = "ctrl+shift+s"
@@ -6495,7 +6495,14 @@ def _neutralize_invented_greeting(body: str) -> str:
 
 _MAILTO_MAX_CHARS = 1500
 _GMAIL_URL_BODY_MAX_CHARS = 1800
-_MAIL_DRAFT_OPENING_MSG = ("Your mail app is opening the draft. If nothing "
+# _OK_PREFIX-marked (CONFIRMED-A-DOUBLE-FAILURE ticket): this is a genuine
+# confirmed action (os.startfile didn't raise) exactly like open_app's own
+# "Opened X." — the reported bug was this string missing the marker, so
+# _is_confirmed_action_success misclassified it as a failure whenever a
+# compound turn's honesty-summary path ran, wrapping a real success inside
+# "I couldn't finish this part: ...".
+_MAIL_DRAFT_OPENING_MSG = (_OK_PREFIX +
+                            "Your mail app is opening the draft. If nothing "
                             "appeared, say 'use gmail' and I'll open it in "
                             "the browser.")
 
@@ -6695,7 +6702,7 @@ def tool_compose_email(to: str, subject: str, body: str, provider: str = "defaul
             webbrowser.open(url)
         except Exception as exc:
             return f"Could not open Gmail: {_fmt_err(exc)}"
-        return (f"Gmail compose is opening in your browser.{clipboard_note}"
+        return (f"{_OK_PREFIX}Gmail compose is opening in your browser.{clipboard_note}"
                  f"{save_note}{assumption_note}"
                  + _format_verify_tag("file", None, None, before))
 
@@ -9598,6 +9605,49 @@ def _clause_expected_tools(clause: str) -> set:
         expected |= _CLAUSE_VERB_TOOL_MAP.get(verb.lower(), set())
     return expected
 
+_SATISFACTION_OVERLAP_MIN_LEN = 4
+
+def _clause_satisfied_by_result(clause: str, turn_tool_calls: list) -> bool:
+    """OVER-SEGMENTATION RESCUE (CONFIRMED-A-DOUBLE-FAILURE ticket): a
+    clause whose own recognized verb maps to a DIFFERENT tool than what
+    actually ran can still be the SAME real-world action described
+    twice — "ill send it to X" and "open it in my gmail" are one
+    compose_email(provider='gmail') call, not two, but "send"->
+    {send_email,compose_email} and "open"->{open_app,open_url} share no
+    tool name, so the primary verb-set check alone can't see it.
+
+    Deliberately NOT fixed by widening _CLAUSE_VERB_TOOL_MAP (e.g. adding
+    compose_email to "open"'s set) — that's a blanket rule with no
+    relation to what actually ran, and would just as happily "satisfy" a
+    genuinely-dropped, unrelated "open spotify" clause with a same-turn
+    email call. Instead this checks REAL evidence: a distinctive content
+    word (>=4 chars, not filler, not the clause's own recognized verb —
+    matching the verb trivially proves nothing) shared between the
+    clause and a CONFIRMED executed call's own result text. Requiring
+    _is_confirmed_action_success keeps this fail-safe per rule 12 — a
+    merely-attempted-but-failed call can never rescue a clause from
+    being honestly reported."""
+    verbs = {v.lower() for v in _TOOL_VERB_RE.findall(clause or "")}
+    clause_words = {
+        w for w in re.findall(r"[a-z']+", (clause or "").lower())
+        if len(w) >= _SATISFACTION_OVERLAP_MIN_LEN
+        and w not in _COMPOUND_SEGMENT_FILLER_WORDS
+        and w not in verbs
+    }
+    if not clause_words:
+        return False
+    for _name, raw_result in turn_tool_calls:
+        if not _is_confirmed_action_success(raw_result):
+            continue
+        result_words = {
+            w for w in re.findall(r"[a-z']+", _strip_ok(raw_result).lower())
+            if len(w) >= _SATISFACTION_OVERLAP_MIN_LEN
+            and w not in _COMPOUND_SEGMENT_FILLER_WORDS
+        }
+        if clause_words & result_words:
+            return True
+    return False
+
 def _unaddressed_compound_clauses(user_visible: str, turn_tool_calls: list) -> list:
     """Structural clauses (see _split_compound_clauses) not yet covered
     by this turn's genuine tool calls. A clause with a RECOGNIZED verb
@@ -9618,7 +9668,13 @@ def _unaddressed_compound_clauses(user_visible: str, turn_tool_calls: list) -> l
     costs an EXTRA round on a heuristic miss) carries the real weight of
     "give an unrecognized verb its own round" — this function only ever
     forces a re-entry once execution has already proven the turn is
-    action-shaped."""
+    action-shaped.
+
+    Either branch above is still overridden by _clause_satisfied_by_result
+    when a clause LOOKS unaddressed by tool name alone but an already-
+    executed, CONFIRMED call's own result text shows it's the same real
+    action described a second way (see that function's own docstring —
+    the "ill send it to X" / "open it in my gmail" ticket)."""
     clauses = _split_compound_clauses(user_visible)
     if len(clauses) < 2:
         return []
@@ -9627,10 +9683,11 @@ def _unaddressed_compound_clauses(user_visible: str, turn_tool_calls: list) -> l
     for c in clauses:
         expected = _clause_expected_tools(c)
         if expected:
-            if not (expected & executed):
+            if not (expected & executed) and not _clause_satisfied_by_result(c, turn_tool_calls):
                 unaddressed.append(c)
         elif turn_tool_calls and len(turn_tool_calls) < len(clauses):
-            unaddressed.append(c)
+            if not _clause_satisfied_by_result(c, turn_tool_calls):
+                unaddressed.append(c)
     return unaddressed
 
 # Bounds the tool loop for a compound turn now that it's no longer cut
@@ -9654,17 +9711,36 @@ def _progress_honesty_summary(turn_tool_calls: list) -> str:
     first — but the ticket's own example phrasing ("Reminder set...
     Spotify opened but...") is successes-before-failures regardless of
     which order the tools actually ran in, so that's what this states
-    now rather than leaving it to coincide with call order."""
+    now rather than leaving it to coincide with call order.
+
+    FAILURE LABEL SCOPED TO ACTION_TOOLS (CONFIRMED-A-DOUBLE-FAILURE
+    ticket, FIX C): the "I couldn't finish this part:" wording used to
+    apply to ANY marker-less result, from ANY tool — but _OK_PREFIX is
+    only a convention ACTION_TOOLS (plus the synthetic "(unattempted)"
+    entries the compound re-entry above appends) actually use. A tool
+    outside that set (create_document, remember_fact, web_answers,
+    research, add_contact, ...) that returns a genuine, honestly-worded
+    success with no marker — compose_email's own success text was
+    exactly this case, the reported bug — got wrapped in the failure
+    template purely for lacking a marker it was never using. Anything
+    outside ACTION_TOOLS/"(unattempted)" is now shown NEUTRALLY instead:
+    its own text stands as-is, never guessed at as success OR failure by
+    this function (the tool's own wording is already the honest outcome,
+    per rule 7/8 — this function's job is only to avoid the MODEL's
+    synthesis papering over a real ACTION_TOOLS failure, not to
+    re-judge every other tool's result)."""
     if not turn_tool_calls:
         return "I wasn't able to complete that."
-    successes, failures = [], []
+    successes, other, failures = [], [], []
     for name, raw_result in turn_tool_calls:
         text = _strip_ok(raw_result)
         if _is_confirmed_action_success(raw_result):
             successes.append(text)
-        else:
+        elif name in ACTION_TOOLS or name == "(unattempted)":
             failures.append(f"I couldn't finish this part: {text}")
-    return " ".join(successes + failures)
+        else:
+            other.append(text)
+    return " ".join(successes + other + failures)
 
 # ── RISK REGISTRY (reversibility) ───────────────────────────────────────
 # Per-tool reversible flag — P2's Undo toast keys off this (plus a real

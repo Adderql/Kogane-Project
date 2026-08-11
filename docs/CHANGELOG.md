@@ -4,6 +4,52 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
+- **v10.06** · `PENDING` · CONFIRMED-A-DOUBLE-FAILURE (reported bug: right
+  after a draft, "ok ill send t to aweegbuna@gmail.com, open it in my
+  gmail" opened Gmail compose fully populated — a genuine SUCCESS — but
+  replied "I couldn't finish this part: Gmail compose is opening in
+  your browser. I couldn't finish this part: Never attempted — no tool
+  call happened for 'open it in my gmail'."). Two compounding bugs, both
+  fixed:
+  FIX A — compose_email's own confirmed-success returns (the gmail-
+  browser branch, and _MAIL_DRAFT_OPENING_MSG shared by the mailto/.eml
+  branches) never carried the _OK_PREFIX marker every other confirmed
+  action (open_app, play_music, ...) uses, so `_progress_honesty_summary`
+  (which loops over ALL of turn_tool_calls, not just ACTION_TOOLS)
+  misclassified a real success as unconfirmed and wrapped it in the
+  "I couldn't finish this part:" template. Both success paths now
+  carry _OK_PREFIX like every other confirmed action.
+  FIX B — over-segmentation: "ill send it to X" and "open it in my
+  gmail" are one action described twice ("send"->{send_email,
+  compose_email}, "open"->{open_app,open_url} in _CLAUSE_VERB_TOOL_MAP
+  share no tool name), so the second clause looked unaddressed despite
+  being satisfied by the SAME compose_email(provider='gmail') call.
+  New `_clause_satisfied_by_result` rescue: a clause otherwise deemed
+  unaddressed is satisfied when a CONFIRMED executed call's own result
+  text shares a distinctive content word (>=4 chars, not filler, not
+  the clause's own verb) with it — real evidence, never a blanket verb-
+  map addition (which would let one email call silently swallow an
+  unrelated "open spotify" clause too); a merely-attempted-but-failed
+  call can never rescue a clause, kept fail-safe per rule 12. v10.02's
+  comma segmentation itself is untouched, exactly as instructed.
+  FIX C — audited every place a tool result gets folded into a summary
+  template: `_progress_honesty_summary` (all 3 call sites — the still-
+  unaddressed/unverified-step path, the compound tool-call cap, and
+  max-rounds exhaustion) was the only offender, and the SAME confusion
+  was possible for ANY non-ACTION_TOOLS tool with no marker convention
+  of its own (create_document, remember_fact, web_answers, research,
+  add_contact, ...) — its genuine result would ALSO get guessed as a
+  failure. The "I couldn't finish this part:" label is now scoped to
+  ACTION_TOOLS + the synthetic "(unattempted)" entries only; anything
+  else is shown neutrally, its own honest text standing as-is, never
+  guessed at as success or failure. The 4 fabrication-detector functions
+  and the duplicate-call relay message were audited too — safe, neither
+  pattern wraps a result in a verdict template. Confirmed live: the
+  exact reproduction now opens Gmail (recipient/subject/body correct)
+  and reports success cleanly with zero couldn't-finish text; "open
+  notepad and set a reminder for 6" with the reminder genuinely never
+  attempted still reports honestly, exactly once, naming the clause in
+  the player's own words, alongside the real "Opened Notepad." success.
 - **v10.05** · `5b34227` · EMAIL DRAFT WITHOUT A RECIPIENT (reported bug:
   compose_email couldn't write a draft at all without an address — "write
   an email to a hiring manager..." got "Never attempted", "do it" asked

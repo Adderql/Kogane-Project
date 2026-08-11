@@ -2258,6 +2258,217 @@ def test_compound_clause_reentry_hard_cap_reports_honest_failure(kogane):
         kogane.conversation_history.clear()
 
 
+def test_double_failure_report_gmail_clause_end_to_end(kogane):
+    """CONFIRMED-A-DOUBLE-FAILURE ticket, live repro: "ok ill send t to
+    aweegbuna@gmail.com, open it in my gmail" — ONE real compose_email
+    call (provider='gmail') satisfies BOTH structural clauses ("send t
+    to X" and "open it in my gmail" describe the same action), but the
+    "open" verb maps to {open_app, open_url} in _CLAUSE_VERB_TOOL_MAP,
+    not compose_email, so clause 2 used to look unaddressed. Combined
+    with compose_email's success text never carrying _OK_PREFIX, the
+    reported bug wrapped that real success AND a synthetic "never
+    attempted" entry both in "I couldn't finish this part:" — a
+    SUCCESSFUL Gmail compose reported as a double failure. Must now
+    resolve in exactly 2 model rounds (no wasted re-entry) with the
+    model's own natural reply intact, zero "I couldn't finish"/"Never
+    attempted" wording anywhere."""
+    import io, contextlib
+    kogane.conversation_history.clear()
+    orig_run_tool, orig_client = kogane._run_tool, kogane.groq_client
+    gmail_ok = f"{kogane._OK_PREFIX}Gmail compose is opening in your browser."
+
+    def fake_run_tool(name, args, status_cb, reminder_cb, user_message="", files_out=None, **_kw):
+        if name == "compose_email":
+            return gmail_ok
+        return "ok"
+
+    kogane._run_tool = fake_run_tool
+    text = "ok ill send t to aweegbuna@gmail.com, open it in my gmail"
+    round1 = [
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_1", name="compose_email",
+                        arguments=json.dumps({"to": "aweegbuna@gmail.com",
+                                               "subject": "Following up",
+                                               "body": "...", "provider": "gmail"}))),
+        finish_chunk("tool_calls"),
+    ]
+    round2 = [text_chunk("Done — Gmail's open with your draft ready to send."),
+              finish_chunk("stop")]
+    client = FakeGroqClient([round1, round2])
+    kogane.groq_client = client
+    failures = []
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            reply = kogane.ask_groq(text, text, _noop, _noop)
+        out = buf.getvalue()
+        if len(client.chat.completions.calls) != 2:
+            failures.append(f"expected exactly 2 model rounds (no wasted re-entry), "
+                             f"got {len(client.chat.completions.calls)}")
+        if "compound clause re-entry" in out:
+            failures.append("the satisfied 'open it in my gmail' clause must never "
+                             "trigger a re-entry round")
+        if "I couldn't finish this part" in reply:
+            failures.append(f"a real success must never be reported as a failure: {reply!r}")
+        if "Never attempted" in reply:
+            failures.append(f"a satisfied clause must never be marked unattempted: {reply!r}")
+        if reply != "Done — Gmail's open with your draft ready to send.":
+            failures.append(f"expected the model's own natural reply untouched, got {reply!r}")
+    finally:
+        kogane._run_tool, kogane.groq_client = orig_run_tool, orig_client
+        kogane.conversation_history.clear()
+    return (not failures, "; ".join(failures))
+
+
+def test_clause_satisfied_by_result_rescue(kogane):
+    """FIX B unit coverage: a clause whose verb-derived expected-tool set
+    doesn't intersect what ran can still be rescued by a CONFIRMED
+    executed call's own result text sharing a distinctive word with it
+    — but only when that evidence is real. A merely-attempted, FAILED
+    call must never rescue anything (fail-safe, rule 12), and an
+    unrelated clause with no shared distinctive word must stay
+    unaddressed (guards against the rescue over-satisfying and silently
+    dropping a genuinely separate action)."""
+    failures = []
+    gmail_ok = f"{kogane._OK_PREFIX}Gmail compose is opening in your browser."
+    gmail_fail = "Could not open Gmail: some error"
+
+    if not kogane._clause_satisfied_by_result("open it in my gmail",
+                                                [("compose_email", gmail_ok)]):
+        failures.append("a confirmed compose_email(gmail) call must satisfy "
+                         "'open it in my gmail'")
+    if kogane._clause_satisfied_by_result("open it in my gmail",
+                                            [("compose_email", gmail_fail)]):
+        failures.append("a FAILED (unconfirmed) call must never rescue a clause")
+    if kogane._clause_satisfied_by_result("open spotify",
+                                            [("compose_email", gmail_ok)]):
+        failures.append("an unrelated clause must not be satisfied by a "
+                         "same-turn but unrelated confirmed call")
+
+    unaddressed = kogane._unaddressed_compound_clauses(
+        "ok ill send t to aweegbuna@gmail.com, open it in my gmail",
+        [("compose_email", gmail_ok)])
+    if unaddressed:
+        failures.append(f"the full repro message must have zero unaddressed "
+                         f"clauses once compose_email confirmed success, got {unaddressed!r}")
+
+    still_dropped = kogane._unaddressed_compound_clauses(
+        "email dave, then open spotify",
+        [("compose_email", gmail_ok)])
+    if not any("spotify" in c for c in still_dropped):
+        failures.append(f"a genuinely distinct, unattempted 'open spotify' clause "
+                         f"must still be reported, got {still_dropped!r}")
+    return (not failures, "; ".join(failures))
+
+
+def test_progress_honesty_summary_never_wraps_ok_marker_in_failure(kogane):
+    """FIX A's own required test: no string carrying the _OK_PREFIX
+    marker may ever end up inside the "I couldn't finish this part:"
+    template — regardless of which tool produced it, ACTION_TOOLS or
+    not. Exercises the exact reported shape (a confirmed compose_email
+    success alongside a synthetic unattempted entry) plus a mixed
+    ACTION_TOOLS success/failure pair."""
+    failures = []
+
+    def _assert_no_ok_in_failures(turn_tool_calls, label):
+        summary = kogane._progress_honesty_summary(turn_tool_calls)
+        for name, raw_result in turn_tool_calls:
+            if raw_result.startswith(kogane._OK_PREFIX):
+                stripped = kogane._strip_ok(raw_result)
+                wrapped = f"I couldn't finish this part: {stripped}"
+                if wrapped in summary:
+                    failures.append(f"[{label}] OK-marked result for {name!r} ended up "
+                                     f"inside the failure template: {summary!r}")
+
+    gmail_ok = f"{kogane._OK_PREFIX}Gmail compose is opening in your browser."
+    _assert_no_ok_in_failures(
+        [("compose_email", gmail_ok),
+         ("(unattempted)", "Never attempted — no tool call happened for 'x'.")],
+        "reported bug shape")
+
+    _assert_no_ok_in_failures(
+        [("open_app", f"{kogane._OK_PREFIX}Opened Notepad."),
+         ("play_music", "Couldn't start playback — no active Spotify device found.")],
+        "mixed ACTION_TOOLS success/failure")
+
+    # And the inverse direction (FIX C): a genuine ACTION_TOOLS failure
+    # must still be labeled, never silently dropped into the neutral bucket.
+    mixed = kogane._progress_honesty_summary(
+        [("open_app", f"{kogane._OK_PREFIX}Opened Notepad."),
+         ("play_music", "Couldn't start playback — no active Spotify device found.")])
+    if "I couldn't finish this part: Couldn't start playback" not in mixed:
+        failures.append(f"a genuine ACTION_TOOLS failure must still be labeled, "
+                         f"got {mixed!r}")
+    return (not failures, "; ".join(failures))
+
+
+def test_progress_honesty_summary_non_action_tool_shown_neutrally(kogane):
+    """FIX C: a tool outside ACTION_TOOLS that returns a genuine,
+    honestly-worded result with no _OK_PREFIX marker (create_document,
+    web_answers, research, ... — most tools never use that marker at
+    all) must never be guessed at as a failure just for lacking a
+    convention it was never using. Shown plainly instead, no verdict."""
+    failures = []
+    summary = kogane._progress_honesty_summary(
+        [("create_document", "Created 'notes.docx' with 3 paragraphs.")])
+    if "I couldn't finish this part:" in summary:
+        failures.append(f"a non-ACTION_TOOLS result must never be wrapped in the "
+                         f"failure template just for lacking _OK_PREFIX: {summary!r}")
+    if "Created 'notes.docx' with 3 paragraphs." not in summary:
+        failures.append(f"the tool's own honest text must still appear: {summary!r}")
+    return (not failures, "; ".join(failures))
+
+
+def test_compound_dropped_reminder_reports_once_honestly(kogane):
+    """VERIFY case from the ticket, verbatim: "open notepad and set a
+    reminder for 6" with the reminder never actually attempted (model
+    defers, even after the one re-entry) — must still report honestly,
+    in the player's own words, EXACTLY ONCE. Also guards against FIX B's
+    rescue over-satisfying: open_app's unrelated "Opened Notepad." must
+    share no distinctive word with the reminder clause, so it must NOT
+    rescue it into looking satisfied."""
+    import io, contextlib
+    kogane.conversation_history.clear()
+    orig_run_tool, orig_client = kogane._run_tool, kogane.groq_client
+    notepad_ok = f"{kogane._OK_PREFIX}Opened Notepad."
+
+    def fake_run_tool(name, args, status_cb, reminder_cb, user_message="", files_out=None, **_kw):
+        if name == "open_app":
+            return notepad_ok
+        return "ok"
+
+    kogane._run_tool = fake_run_tool
+    text = "open notepad and set a reminder for 6"
+    round1 = [
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_1", name="open_app",
+                        arguments=json.dumps({"name": "notepad"}))),
+        finish_chunk("tool_calls"),
+    ]
+    round2 = [text_chunk("What should the reminder say?"), finish_chunk("stop")]
+    round3 = [text_chunk("Sorry, still not sure what to remind you about."),
+              finish_chunk("stop")]
+    client = FakeGroqClient([round1, round2, round3])
+    kogane.groq_client = client
+    failures = []
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            reply = kogane.ask_groq(text, text, _noop, _noop)
+        count = reply.count("I couldn't finish this part:")
+        if count != 1:
+            failures.append(f"expected exactly ONE failure report, got {count} in {reply!r}")
+        if "set a reminder for 6" not in reply:
+            failures.append(f"the report must name the clause in the player's own "
+                             f"words: {reply!r}")
+        if "Never attempted" not in reply:
+            failures.append(f"expected the honest never-attempted wording: {reply!r}")
+        if "Opened Notepad." not in reply:
+            failures.append(f"the real success must still be named: {reply!r}")
+    finally:
+        kogane._run_tool, kogane.groq_client = orig_run_tool, orig_client
+        kogane.conversation_history.clear()
+    return (not failures, "; ".join(failures))
+
+
 def test_progress_honesty_successes_first(kogane):
     """A2 item 1: _progress_honesty_summary states successes before
     failures regardless of call order — the ticket's own example
@@ -2576,6 +2787,16 @@ def test_compound_commands(kogane):
          test_compound_clause_reentry_completes_skipped_intent(kogane)),
         ("structural clause re-entry: hard cap, honest failure never claimed as done",
          test_compound_clause_reentry_hard_cap_reports_honest_failure(kogane)),
+        ("CONFIRMED-A-DOUBLE-FAILURE: gmail clause described twice resolves as one "
+         "success, end-to-end", test_double_failure_report_gmail_clause_end_to_end(kogane)),
+        ("FIX B: satisfaction-matching rescue for over-segmented clauses",
+         test_clause_satisfied_by_result_rescue(kogane)),
+        ("FIX A: no OK-marked result ever ends up inside the couldn't-finish template",
+         test_progress_honesty_summary_never_wraps_ok_marker_in_failure(kogane)),
+        ("FIX C: a non-ACTION_TOOLS result is shown neutrally, never guessed as failure",
+         test_progress_honesty_summary_non_action_tool_shown_neutrally(kogane)),
+        ("VERIFY: a genuinely dropped clause still reports honestly, exactly once",
+         test_compound_dropped_reminder_reports_once_honestly(kogane)),
         ("A2 item 1: progress-honesty summary states successes first",
          test_progress_honesty_successes_first(kogane)),
         ("A2 item 2: reminder label scavenging guard",
