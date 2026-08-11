@@ -17,24 +17,39 @@ first.
     check wouldn't mask what was being tested — the REAL same-verb case
     is still untested and probably still broken. Verify with "open
     spotify and open my spotify playlist doc".
-0. UNBUDGETED CLARIFY ASKS (found while fixing v10.05's email draft-only
-   bug): compose_email's own no-match ask used to call _request_clarify
-   unconditionally, with no _clarify_budget_exhausted check, so it could
-   ask the identical question forever — now fixed, wired to the same
-   budget set_reminder/start_call already respect. The SAME gap still
-   exists in two other callers, not fixed this session (kept scoped to
-   email): start_call's "which app" ask (tool_start_call, the `if not
-   chosen: return _request_clarify(...)` branch) and site_search's
-   "search for what?" ask (both call sites). Neither has a reported user
-   complaint yet, but both can theoretically loop the same way.
+0. UNBUDGETED CLARIFY ASKS — CLOSED v10.07 for both remaining callers:
+   start_call's "which app" ask now routes through _uncertainty_gate
+   (ClarifyChoice + budget) instead of an unconditional _request_clarify;
+   site_search's "search for what?" ask (both call sites) stays free-text
+   (no candidate list to offer) but now checks _clarify_budget_exhausted
+   too, degrading to opening the site's homepage instead of asking a
+   third time.
+0b. OFFICE RESOLUTION QUALITY (found in v10.07's PRE-CHECK, NOT fixed —
+    out of that ticket's ClarifyChoice-delivery scope): "open office" on
+    a machine with WPS Office (no real Microsoft Office) resolves
+    CONFIDENTLY, never hitting AMBIGUOUS at all, to "Office language
+    preferences" — a control-panel applet, not a real Office app.
+    _resolve_app_index's tie-break (5 apps contain "office"; only "office
+    language preferences" normalizes to a key literally starting with
+    "office") prefers that startswith match over every other substring
+    hit, including the real WPS Office install. A verified-but-wrong
+    launch (LaunchVerifier tag intact — see FIX C), not an unverified
+    claim. Needs its own look at whether "starts with the query" is too
+    strong a tie-break signal when the winner is an obscure sub-item
+    ("X language preferences"/"uninstall X"/"X configuration tools") and
+    a more central match exists.
 1. ClarifyChoice: wire the remaining ambiguous-result tools. The widget
    + structural trigger (ToolAmbiguous type, round-loop isinstance()
    check, ClarifyChoice picker, resolved-alias cache written only by a
    real pick) shipped with open_app's own _resolve_app_index tie as the
-   one reference wiring. play_music, play_video, and any other tool that
-   currently guesses among multiple candidates still need their own
-   confidence rule + ToolAmbiguous return wired in — this was
-   deliberately scoped to one tool per session.
+   one reference wiring; v10.07 generalized the resume beyond open_app
+   and moved _uncertainty_gate itself onto ToolAmbiguous, so every
+   caller of the shared gate (compose_email's contact ambiguity,
+   start_call's contact AND app ambiguity, open_app's semantic second
+   pass) now gets a real picker for free. play_music, play_video, and
+   any other tool that currently GUESSES among multiple candidates
+   (rather than asking via the shared gate) still need their own
+   confidence rule + ToolAmbiguous return wired in from scratch.
 2. CONFIRM/CLARIFY TAG-RELAY SUPPRESSION RISK (found while building
    ClarifyChoice): _pending_confirm and _pending_clarify's widgets
    ([CONFIRM:tool]/[NEED_PARAM:tool:param]) only render if the model

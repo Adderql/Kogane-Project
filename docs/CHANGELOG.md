@@ -4,6 +4,61 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
+- **v10.07** · `(pending)` · CLARIFYCHOICE PICKER NEVER RENDERED IN LIVE USE
+  (reported bug: "open office" claimed success with no detail, "open
+  studio" crashed to "Something went wrong. Try again.", "open code"
+  fell back to the pre-ClarifyChoice text path suggesting "Node.Js and
+  Claude" — three attempts, zero pickers). PRE-CHECK found the root
+  cause was NOT the suspected fast-path bypass: `_run_tool` itself —
+  the ONE function every dispatch path funnels through — piped its
+  result through 5 string-only tag-popping helpers with no
+  isinstance(ToolAmbiguous) guard, so it crashed internally (TypeError
+  in `_pop_file_tags`) before EVER returning to any caller, including
+  the round loop's own correct isinstance() check. "open office"
+  wasn't ambiguous at all — `_resolve_app_index`'s own startswith tie-
+  break confidently (and wrongly) resolved it to "Office language
+  preferences" over the real WPS Office install, a verified-but-wrong
+  launch, separate from this ticket's scope. "open code" hit a THIRD,
+  unrelated bug: `_APP_ALIASES["code"]` dead-ended on launch failure
+  with a difflib not-found reply, never falling through to real
+  resolution at all.
+  FIX A — `_run_tool` now short-circuits a ToolAmbiguous result before
+  the tag-popping tail; every consumer (the round loop's two tool-call
+  branches — queue play_music included — `_render_direct_tool_result`
+  shared by every direct/fast-path consumer, `_dispatch_open_app_
+  correction`'s worker-thread fast path, and a latent `"in result"`
+  check on a still-ambiguous typed answer) now guards explicitly. New
+  `test_ambiguous_consumer_allowlist` fingerprints every `_run_tool(`/
+  `tool_open_app(` call site (same discipline as
+  `test_status_bubble_emit_allowlist`) so a future unguarded consumer
+  fails the suite instead of hiding. Also fixed: `_APP_ALIASES`'s
+  dead-end on launch failure now falls through to real index/semantic
+  resolution instead of a bare difflib guess (the actual "open code"
+  cause).
+  FIX B — `_uncertainty_gate`'s "ask" decision now returns a real
+  ToolAmbiguous instead of a `[NEED_PARAM]` marker the model had to
+  relay verbatim — ONE clarification mechanism, not two, for every
+  caller: open_app's semantic second-pass, compose_email's contact
+  ambiguity, start_call's contact ambiguity, AND (newly wired this
+  session, per the ticket) start_call's own "which app" ask. site_
+  search's free-text query ask has no candidate list to offer (nothing
+  for ClarifyChoice to show) so it stays text-based, but now respects
+  the same per-conversation clarify budget every other caller does —
+  closing pending_queue item 0's other unbudgeted gap — degrading to
+  opening the site's homepage (assumption disclosed) instead of asking
+  a third time. `_on_clarify_choice_selected`'s resume generalized from
+  an open_app special case to the same `{param}_answer` convention
+  every tool's `_run_tool` branch already supports.
+  FIX C — confirmed, no change needed: every `tool_open_app` success
+  path already carries a `[VERIFY:...]` tag consumed by the existing
+  LaunchVerifier.
+  FIX D — ClarifyChoice gained a trailing "Something else — type it"
+  row; picking it hands the pending ambiguity off to the SAME
+  deterministic `_pending_clarify` text-answer resume P4 already uses,
+  so the player's next message resolves it in code (never through the
+  model) and caches a hit exactly like a real pick.
+  pending_queue item -1 (same-verb coarseness) and item 2 (confirm/
+  clarify tag-relay suppression) remain open, out of scope here.
 - **v10.06.1** · `b7af428` · FIX B THRESHOLD HARDENED (review finding on
   v10.06's own _clause_satisfied_by_result: the ANY-shared-word rescue
   was itself a false-positive risk — "open spotify" and "open my

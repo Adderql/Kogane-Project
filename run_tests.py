@@ -27,7 +27,7 @@ _EMIT_CALL_ALLOWLIST = {
     'self._add_status("Cancelled.") if self._active_confirm_bar is bar:',
     'self._add_status("Cancelled.", persist=False) return if _pen',
     'self._add_status("Cancelled.", persist=False) return if self',
-    'self._add_status("No selection made — nothing opened.") # ── STOP / REGENER',
+    'self._add_status("No selection made — nothing opened.") def _on_clarify_cho',
     'self._add_status("I can\'t reach a microphone.", persist=False) retur',
     'self._add_status("I didn\'t catch anything — try again?", persist=False)',
     'self._add_status("That reminder no longer exists.") return',
@@ -3774,7 +3774,13 @@ def test_open_app_confirms_success(kogane):
             1, stderr="'calendar' is not recognized as an internal or "
                       "external command, operable program or batch file.")
         result = kogane.tool_open_app("calendar")
-        if not result.startswith("I couldn't find 'calendar'"):
+        # ALIAS FALL-THROUGH FIX (PRE-CHECK finding, "open code"): an
+        # alias whose launch fails no longer dead-ends on the spot — it
+        # falls through to a real index/semantic resolution attempt, same
+        # as any other miss, landing on _app_missing_reply's wording
+        # (with the "web version" offer) instead of _app_not_found_
+        # message's older, offer-less text.
+        if not result.startswith("Couldn't find 'calendar'") or "web version" not in result:
             failures.append(f"unrecognized command must be honest failure, got {result!r}")
         if result.startswith(kogane._OK_PREFIX) or "Launched" in result:
             failures.append(f"must never claim success on a shell failure: {result!r}")
@@ -3823,7 +3829,10 @@ def test_open_app_uri_alias(kogane):
         kogane.os.startfile = lambda target: (_ for _ in ()).throw(
             OSError("no handler registered for outlookcal"))
         result2 = kogane.tool_open_app("calendar")
-        if not result2.startswith("I couldn't find 'calendar'"):
+        # ALIAS FALL-THROUGH FIX: see test_open_app_confirms_success's
+        # own note — a failed alias now falls through to a real miss
+        # resolution instead of dead-ending immediately.
+        if not result2.startswith("Couldn't find 'calendar'"):
             failures.append(f"unregistered URI protocol must be an honest "
                              f"failure, got {result2!r}")
     finally:
@@ -4554,15 +4563,25 @@ def test_uncertainty_gate_branch_table(kogane):
     """UNIVERSAL UNCERTAINTY CONTRACT ticket, item 1: _uncertainty_gate
     generalizes set_reminder's own dispatch pattern — pure decision from
     a candidate count plus the shared per-conversation question budget,
-    reusable by any tool."""
+    reusable by any tool.
+
+    FIX B (ClarifyChoice ticket, "one clarification mechanism, not
+    two"): the 'ask' payload is now a real ToolAmbiguous, never a
+    [NEED_PARAM] marker string the model has to relay — and the gate
+    itself arms nothing at all (pure decision function; the CALLER's own
+    consumer — _run_tool's guard, the round loop, _render_direct_tool_
+    result — is what arms _pending_clarify_choice, exactly like
+    open_app's own genuine-tie branch already worked)."""
     failures = []
     orig_budget = dict(kogane._clarify_asks_by_conv)
     orig_pending = kogane._pending_clarify
+    orig_pending_choice = kogane._pending_clarify_choice
     orig_conv = kogane._active_conv_id
     try:
         kogane._active_conv_id = "gate-table-test"
         kogane._clarify_asks_by_conv = {}
         kogane._pending_clarify = None
+        kogane._pending_clarify_choice = None
 
         decision, payload = kogane._uncertainty_gate("t", "p", [], "q?", {})
         if (decision, payload) != ("miss", None):
@@ -4572,44 +4591,48 @@ def test_uncertainty_gate_branch_table(kogane):
         if (decision, payload) != ("act", "Only"):
             failures.append(f"1 candidate: expected ('act', 'Only'), got {(decision, payload)}")
 
-        # 2-5 candidates, budget available -> ask, arming a REAL picker
-        # (candidates + "Something else"), never a bare string.
+        # 2-5 candidates, budget available -> ask, returning a real
+        # ToolAmbiguous — the gate itself never touches any global state.
         decision, payload = kogane._uncertainty_gate(
             "t", "p", ["A", "B", "C"], "Which one?", {"x": 1})
         if decision != "ask":
             failures.append(f"2-5 candidates, budget available: expected 'ask', "
                              f"got {(decision, payload)}")
-        if kogane._pending_clarify is None or kogane._pending_clarify["options"] != (
-                ["A", "B", "C", "Something else"]):
-            failures.append(f"picker options must be candidates + 'Something else', "
-                             f"got {kogane._pending_clarify}")
-        if "[NEED_PARAM:t:p]" not in payload:
-            failures.append(f"'ask' payload must carry the real clarify marker: {payload!r}")
+        if not isinstance(payload, kogane.ToolAmbiguous):
+            failures.append(f"'ask' payload must be a real ToolAmbiguous, "
+                             f"never a string: {payload!r}")
+        else:
+            if (payload.tool, payload.param, payload.prompt) != ("t", "p", "Which one?"):
+                failures.append(f"ToolAmbiguous fields don't match the call: "
+                                 f"{(payload.tool, payload.param, payload.prompt)}")
+            if [c["label"] for c in payload.candidates] != ["A", "B", "C"]:
+                failures.append(f"candidates must match verbatim, got {payload.candidates}")
+            if payload.other_args != {"x": 1}:
+                failures.append(f"other_args must round-trip, got {payload.other_args}")
+        if kogane._pending_clarify is not None or kogane._pending_clarify_choice is not None:
+            failures.append("the gate itself must never arm any global pending state "
+                             "(pure decision function — the caller arms it)")
 
-        # More than 5 candidates -> capped at 5 in the picker.
-        kogane._pending_clarify = None
+        # More than 5 candidates -> capped at 5 on the ToolAmbiguous.
         kogane._clarify_asks_by_conv = {}
         many = [f"App{i}" for i in range(8)]
         decision, payload = kogane._uncertainty_gate("t", "p", many, "Which?", {})
-        if len(kogane._pending_clarify["options"]) != 6:   # 5 + "Something else"
-            failures.append(f"expected the picker capped at 5 candidates + "
-                             f"'Something else', got {kogane._pending_clarify['options']}")
+        if len(payload.candidates) != 5:
+            failures.append(f"expected candidates capped at 5, got {payload.candidates}")
 
         # BUDGET EXHAUSTION: once _CLARIFY_BUDGET_MAX asks have fired for
         # this conversation, a NEW ambiguous case acts on the top
         # candidate instead of asking a third time — never a hang, never
         # a silent pick with no way to know it happened (logged).
-        kogane._pending_clarify = None
         kogane._clarify_asks_by_conv = {"gate-table-test": kogane._CLARIFY_BUDGET_MAX}
         decision, payload = kogane._uncertainty_gate("t", "p", ["X", "Y"], "Which?", {})
         if (decision, payload) != ("act", "X"):
             failures.append(f"budget exhausted: expected ('act', 'X') on the top "
                              f"candidate, got {(decision, payload)}")
-        if kogane._pending_clarify is not None:
-            failures.append("budget-exhausted act must never arm a picker")
     finally:
         kogane._clarify_asks_by_conv = orig_budget
         kogane._pending_clarify = orig_pending
+        kogane._pending_clarify_choice = orig_pending_choice
         kogane._active_conv_id = orig_conv
     return (not failures, "; ".join(failures))
 
@@ -9680,6 +9703,300 @@ def test_round_loop_compound_ambiguous_still_addresses_other_segment(kogane):
     return (not failures, "; ".join(failures))
 
 
+# FIX A (CLARIFYCHOICE PICKER NEVER RENDERED ticket): every _run_tool(/
+# tool_open_app( call site in kogane.py, fingerprinted the SAME way
+# test_status_bubble_emit_allowlist locks in status_cb/_add_status call
+# sites — a NEW call site that consumes a raw tool result must be
+# reviewed for its own ToolAmbiguous guard before being added here
+# deliberately, never silently. def lines are excluded (not consumers).
+_AMBIGUOUS_CONSUMER_ALLOWLIST = {
+    'tool_open_app("spotify") for _ in range(5): _time.sleep(2)',
+    'tool_open_app(name_answer, original_query=str(args.get("original_query", "")))',
+    'tool_open_app(str(args.get("name", ""))) elif name == "search_web":',
+    '_run_tool(tc.function.name, call_args, status_cb,',
+    '_run_tool(tc.function.name, args, status_cb, reminder_cb,',
+    '_run_tool(tool_name, merged_args, self._on_tool_status,',
+    '_run_tool(pending["tool"], merged_args, self._on_tool_status,',
+    'tool_open_app(_entity, original_query=_oq) # FIX A: a corrected name',
+}
+
+
+def test_ambiguous_consumer_allowlist(kogane):
+    """FIX A: the ACTUAL "open studio" crash traced back to _run_tool
+    itself piping its result through 5 string-only tag-popping helpers
+    with no isinstance(ToolAmbiguous) guard — a bug that could hide in
+    ANY new call site the same way. Same allowlist discipline as
+    test_status_bubble_emit_allowlist locks in for status_cb/_add_status:
+    a new _run_tool(/tool_open_app( call site not on the list fails this
+    test, forcing a deliberate review (and its own guard) instead of a
+    silent gap."""
+    with open(kogane.__file__, encoding="utf-8") as f:
+        src = f.read()
+    call_re = re.compile(r'(?<!def )(?:\b_run_tool\(|\btool_open_app\()')
+    found = set()
+    for m in call_re.finditer(src):
+        snippet = src[m.start():m.start() + 80]
+        found.add(" ".join(snippet.split()))
+    unexpected = found - _AMBIGUOUS_CONSUMER_ALLOWLIST
+    failures = []
+    if unexpected:
+        failures.append(f"new _run_tool(/tool_open_app( call site(s) not on the "
+                         f"allowlist — review for a ToolAmbiguous guard, then add "
+                         f"to _AMBIGUOUS_CONSUMER_ALLOWLIST if handled: {unexpected!r}")
+    return (not failures, "; ".join(failures))
+
+
+def test_run_tool_never_crashes_on_ambiguous_result(kogane):
+    """THE ACTUAL REPORTED BUG, reproduced directly: "open studio"
+    (a genuine OBS Studio / Roblox Studio tie) crashed with
+    'Something went wrong. Try again.' — not because any fast path
+    bypassed the round loop's own isinstance() check, but because
+    _run_tool crashed internally, before EVER returning to any caller
+    (TypeError inside _pop_file_tags: 'expected string or bytes-like
+    object, got ToolAmbiguous'). This calls _run_tool exactly like the
+    round loop does and proves it now returns the ToolAmbiguous cleanly
+    instead of raising."""
+    failures = []
+    orig_index = dict(kogane._app_index)
+    kogane._app_index = {
+        "OBS Studio": r"C:\Apps\obs64.exe",
+        "Roblox Studio": r"C:\Apps\RobloxStudioBeta.exe",
+    }
+    try:
+        raw_result = kogane._run_tool(
+            "open_app", {"name": "studio"}, _noop, _noop, "open studio")
+        if not isinstance(raw_result, kogane.ToolAmbiguous):
+            failures.append(f"expected _run_tool to return ToolAmbiguous cleanly, "
+                             f"got {type(raw_result).__name__}: {raw_result!r}")
+    except Exception:
+        failures.append(f"_run_tool must never raise on an ambiguous tool result: "
+                         f"{traceback.format_exc()}")
+    finally:
+        kogane._app_index = orig_index
+    return (not failures, "; ".join(failures))
+
+
+def test_open_app_alias_falls_through_on_failure(kogane):
+    """PRE-CHECK finding ("open code"): a name that resolves through
+    _APP_ALIASES used to dead-end the instant that alias target failed
+    to launch (os.startfile + shell both missed) — a bare not-found
+    reply built from difflib string-shape alone, NEVER reaching the real
+    app index or the semantic resolver, so a stale/PATH-dependent alias
+    (VS Code's "code" CLI not on this machine's PATH) permanently masked
+    a real, indexed install. Now it falls through to a normal miss
+    resolution attempt, same as any other total miss."""
+    failures = []
+    orig_index = dict(kogane._app_index)
+    orig_startfile = kogane.os.startfile
+    orig_popen = kogane.subprocess.Popen
+    orig_which = kogane.shutil.which
+    orig_client = kogane.groq_client
+    try:
+        # "code" aliases to the literal command "code" — force BOTH the
+        # startfile AND shell fallback to fail, exactly like a machine
+        # with no VS Code CLI on PATH.
+        kogane._app_index = {"Visual Studio Code": r"C:\Apps\Code.exe"}
+        kogane.os.startfile = lambda target: (_ for _ in ()).throw(
+            OSError("file not found"))
+        kogane.shutil.which = lambda name: None
+        kogane.subprocess.Popen = lambda *a, **kw: (_ for _ in ()).throw(
+            OSError("not recognized"))
+        kogane.groq_client = None   # semantic resolve must fail safe, not crash
+        result = kogane.tool_open_app("code")
+        if isinstance(result, str) and "Node.Js" in result:
+            failures.append(f"must never fall back to difflib string-shape "
+                             f"nonsense from a dead-ended alias: {result!r}")
+        if not isinstance(result, str) or "0 apps" in result:
+            failures.append(f"expected a real fall-through attempt against the "
+                             f"mocked 1-app index, got {result!r}")
+    finally:
+        kogane._app_index = orig_index
+        kogane.os.startfile = orig_startfile
+        kogane.subprocess.Popen = orig_popen
+        kogane.shutil.which = orig_which
+        kogane.groq_client = orig_client
+    return (not failures, "; ".join(failures))
+
+
+def test_site_search_ask_respects_budget(kogane):
+    """pending_queue item 0 (UNBUDGETED CLARIFY ASKS): site_search's own
+    "search for what?" ask has no candidate list (a free-text query),
+    so it can never become a ClarifyChoice picker — but it must still
+    respect the SAME per-conversation budget every other clarify caller
+    does, degrading to opening the site's homepage (assumption
+    disclosed) instead of asking a third time."""
+    failures = []
+    orig_budget = dict(kogane._clarify_asks_by_conv)
+    orig_conv = kogane._active_conv_id
+    orig_open = kogane.webbrowser.open
+    opened = []
+    kogane.webbrowser.open = lambda url: opened.append(url)
+    try:
+        kogane._active_conv_id = "site-search-budget-test"
+        kogane._clarify_asks_by_conv = {"site-search-budget-test": kogane._CLARIFY_BUDGET_MAX}
+        result = kogane._run_tool(
+            "site_search", {"site_key": "youtube", "query_answer": ""}, _noop, _noop)
+        if "[NEED_PARAM:" in result:
+            failures.append(f"budget exhausted must never ask a third time: {result!r}")
+        if not result.startswith(kogane._OK_PREFIX):
+            failures.append(f"expected a confirmed homepage open, got {result!r}")
+        if not opened or "youtube.com" not in opened[-1]:
+            failures.append(f"expected YouTube's homepage to open, opened={opened}")
+    finally:
+        kogane._clarify_asks_by_conv = orig_budget
+        kogane._active_conv_id = orig_conv
+        kogane.webbrowser.open = orig_open
+    return (not failures, "; ".join(failures))
+
+
+class _ClarifyChoiceHarness:
+    """Minimal KoganeWindow stand-in — this suite never instantiates a
+    real QApplication/widget (see test_stream_death_single_bubble's own
+    _Harness), so GUI-layer methods are exercised as real BOUND methods
+    called against a plain object exposing only what they touch."""
+    def __init__(self):
+        self.messages = []
+        self.clarify_choice_calls = 0
+        self._active_clarify_choice = object()   # simulates a live picker widget
+        self._input = self
+
+    def _add_message(self, role, text, animate=True):
+        self.messages.append((role, text))
+    def _add_file_card(self, path): pass
+    def _add_assumption_chip(self, text, tool_name, ref): pass
+    def _show_undo_toast(self, tool_name, ref, label): pass
+    def _add_confirm_bar(self, tool_name): pass
+    def _add_clarify_prompt(self, tool_name): pass
+    def _add_clarify_choice(self):
+        self.clarify_choice_calls += 1
+    def _on_tool_status(self, text): pass
+    def _on_reminder_requested(self, ms, payload): pass
+    def setPlaceholderText(self, text):
+        self.placeholder = text
+    def setFocus(self):
+        self.focused = True
+
+
+def test_render_direct_tool_result_guards_ambiguous(kogane):
+    """FIX A: _render_direct_tool_result is the funnel every DIRECT
+    (non-round-loop) tool-result consumer shares (_on_clarify_option, the
+    P4 pending-clarify text-answer resume, the generalized
+    _on_clarify_choice_selected below) — proving the guard here proves it
+    for all of them at once, same as fixing it once inside _run_tool
+    covers every _run_tool caller."""
+    failures = []
+    orig_pending = kogane._pending_clarify_choice
+    kogane._pending_clarify_choice = None
+    h = _ClarifyChoiceHarness()
+    candidates = [{"label": "Teams", "secondary": "", "value": "Teams"},
+                  {"label": "Skype", "secondary": "", "value": "Skype"}]
+    ambiguous = kogane.ToolAmbiguous(
+        "start_call", "app", "Which app?", candidates, {"contact_or_number": "David"})
+    try:
+        kogane.KoganeWindow._render_direct_tool_result(h, ambiguous)
+        if kogane._pending_clarify_choice is None:
+            failures.append("a ToolAmbiguous result must arm _pending_clarify_choice")
+        elif kogane._pending_clarify_choice["tool"] != "start_call":
+            failures.append(f"wrong tool armed: {kogane._pending_clarify_choice}")
+        if h.clarify_choice_calls != 1:
+            failures.append(f"expected exactly one _add_clarify_choice() call, "
+                             f"got {h.clarify_choice_calls}")
+        if h.messages:
+            failures.append(f"an ambiguous re-arm must never add a text bubble, "
+                             f"got {h.messages}")
+    finally:
+        kogane._pending_clarify_choice = orig_pending
+    return (not failures, "; ".join(failures))
+
+
+def test_clarify_choice_selected_generalizes_beyond_open_app(kogane):
+    """FIX B (ONE clarification mechanism, not two): the resume convention
+    (merged_args[f"{param}_answer"] = candidate value, then _run_tool)
+    that used to be special-cased to open_app now works for ANY
+    _uncertainty_gate caller — proven here with start_call's contact
+    ambiguity, never touching open_app at all."""
+    failures = []
+    orig_pending = kogane._pending_clarify_choice
+    orig_run_tool = kogane._run_tool
+    calls = []
+
+    def fake_run_tool(name, args, status_cb, reminder_cb, user_message="", **_kw):
+        calls.append((name, dict(args)))
+        return f"{kogane._OK_PREFIX}Starting a Teams call with David Okafor."
+    kogane._run_tool = fake_run_tool
+
+    kogane._pending_clarify_choice = {
+        "tool": "start_call", "param": "contact",
+        "prompt": "Which one?",
+        "candidates": [{"label": "David Okafor", "secondary": "", "value": "David Okafor"},
+                        {"label": "David Smith", "secondary": "", "value": "David Smith"}],
+        "other_args": {"app": ""}, "created_at": kogane.datetime.now(),
+    }
+    h = _ClarifyChoiceHarness()
+    # Bind the REAL _render_direct_tool_result so this test proves the
+    # full chain (generalized resume -> real rendering), not just the
+    # resume half.
+    h._render_direct_tool_result = (
+        lambda raw_result: kogane.KoganeWindow._render_direct_tool_result(h, raw_result))
+    try:
+        kogane.KoganeWindow._on_clarify_choice_selected(h, 0)
+        if calls != [("start_call", {"app": "", "contact_answer": "David Okafor"})]:
+            failures.append(f"expected the generic {{param}}_answer resume convention, "
+                             f"got {calls}")
+        if kogane._pending_clarify_choice is not None:
+            failures.append("a resolved pick must clear _pending_clarify_choice")
+        if h.messages != [("ai", "Starting a Teams call with David Okafor.")]:
+            failures.append(f"expected the tool's own result rendered, got {h.messages}")
+    finally:
+        kogane._run_tool = orig_run_tool
+        kogane._pending_clarify_choice = orig_pending
+    return (not failures, "; ".join(failures))
+
+
+def test_clarify_choice_type_it_handoff(kogane):
+    """FIX D: "none of these" hands the pending ambiguity off to the SAME
+    deterministic _pending_clarify text-answer resume P4 already uses —
+    the player's next message resolves it in code, never through the
+    model, and (via tool_open_app's own original_query branch, unchanged)
+    caches a hit exactly like a real pick."""
+    failures = []
+    orig_choice = kogane._pending_clarify_choice
+    orig_clarify = kogane._pending_clarify
+    kogane._pending_clarify = None
+    candidates = [{"label": "Adobe Reader", "secondary": "", "value": "Adobe Reader"},
+                  {"label": "Adobe Acrobat", "secondary": "", "value": "Adobe Acrobat"}]
+    kogane._pending_clarify_choice = {
+        "tool": "open_app", "param": "name", "prompt": "Multiple apps match 'adobe':",
+        "candidates": candidates, "other_args": {"original_query": "adobe"},
+        "created_at": kogane.datetime.now(),
+    }
+    h = _ClarifyChoiceHarness()
+    try:
+        kogane.KoganeWindow._on_clarify_choice_type_it(h)
+        if kogane._pending_clarify_choice is not None:
+            failures.append("type-it must clear the ClarifyChoice picker state")
+        pending = kogane._pending_clarify
+        if pending is None:
+            failures.append("type-it must arm the deterministic _pending_clarify "
+                             "text-answer resume slot")
+        else:
+            if (pending["tool"], pending["param"]) != ("open_app", "name"):
+                failures.append(f"wrong tool/param handed off: "
+                                 f"{(pending['tool'], pending['param'])}")
+            if pending["other_args"] != {"original_query": "adobe"}:
+                failures.append(f"other_args (needed for the cache write) lost in "
+                                 f"handoff: {pending['other_args']}")
+            if pending.get("kind") == "correction":
+                failures.append("type-it's handoff must use the plain resume path, "
+                                 "not the 'no I meant X' correction path")
+        if not getattr(h, "focused", False):
+            failures.append("the composer must receive focus so the player can type")
+    finally:
+        kogane._pending_clarify_choice = orig_choice
+        kogane._pending_clarify = orig_clarify
+    return (not failures, "; ".join(failures))
+
+
 def test_clarify_choice_ticket(kogane):
     checks = [
         ("open_app returns ToolAmbiguous on a genuine inventory tie",
@@ -9690,6 +10007,22 @@ def test_clarify_choice_ticket(kogane):
          test_round_loop_structural_ambiguous_cannot_be_suppressed(kogane)),
         ("compound turn: the other segment still runs, ambiguous call never retried",
          test_round_loop_compound_ambiguous_still_addresses_other_segment(kogane)),
+        ("FIX A allowlist: every _run_tool(/tool_open_app( call site guarded",
+         test_ambiguous_consumer_allowlist(kogane)),
+        ("FIX A regression: _run_tool never crashes on a genuine ambiguous result "
+         "(the actual 'open studio' repro)",
+         test_run_tool_never_crashes_on_ambiguous_result(kogane)),
+        ("FIX A: a failed alias falls through to real resolution instead of "
+         "dead-ending ('open code' repro)",
+         test_open_app_alias_falls_through_on_failure(kogane)),
+        ("FIX B: site_search's free-text ask respects the shared clarify budget",
+         test_site_search_ask_respects_budget(kogane)),
+        ("FIX A: _render_direct_tool_result guards every direct-result consumer",
+         test_render_direct_tool_result_guards_ambiguous(kogane)),
+        ("FIX B: ClarifyChoice resume generalizes beyond open_app",
+         test_clarify_choice_selected_generalizes_beyond_open_app(kogane)),
+        ("FIX D: ClarifyChoice 'type it' hands off to the deterministic resume",
+         test_clarify_choice_type_it_handoff(kogane)),
     ]
     failures = [f"{name}: {detail}" for name, (ok, detail) in checks if not ok]
     return (not failures, "; ".join(failures))
@@ -12583,11 +12916,23 @@ def test_start_call_clarify_and_preferred_app(kogane):
             failures.append(f"expected the preferred_app (whatsapp) to be used, "
                              f"opened={opened}")
 
-        # Ambiguous name ("david") -> clarify, never a guess.
+        # Ambiguous name ("david") -> clarify, never a guess. FIX B (one
+        # clarification mechanism, not two): _uncertainty_gate's own
+        # contact-ambiguity ask is now a real ToolAmbiguous/ClarifyChoice
+        # picker, same as open_app's genuine tie, never a [NEED_PARAM]
+        # marker string.
         opened.clear()
         result2 = kogane.tool_start_call("david")
-        if "[NEED_PARAM:start_call:contact]" not in result2:
-            failures.append(f"ambiguous contact name should clarify, got {result2!r}")
+        if not isinstance(result2, kogane.ToolAmbiguous):
+            failures.append(f"ambiguous contact name should clarify via "
+                             f"ToolAmbiguous, got {result2!r}")
+        else:
+            if (result2.tool, result2.param) != ("start_call", "contact"):
+                failures.append(f"wrong tool/param on the contact ambiguity: "
+                                 f"{(result2.tool, result2.param)}")
+            labels = {c["label"] for c in result2.candidates}
+            if labels != {"David Okafor", "David Smith"}:
+                failures.append(f"expected both Davids as candidates, got {labels}")
         if opened:
             failures.append(f"a clarify must never launch anything, opened={opened}")
 
@@ -12605,12 +12950,17 @@ def test_start_call_clarify_and_preferred_app(kogane):
                              f"got {result3!r}")
 
         # Resolving to a contact with NEITHER an explicit app NOR a
-        # preferred_app correctly asks a SECOND clarify (never a guess).
+        # preferred_app correctly asks a SECOND clarify (never a guess) —
+        # also now a ToolAmbiguous/ClarifyChoice picker (FIX B: start_call's
+        # own "which app" ask, explicitly named in the ticket).
         result4 = kogane._run_tool(
             "start_call", {"app": "", "contact_answer": "David Smith"}, _noop, _noop)
-        if "[NEED_PARAM:start_call:app]" not in result4:
+        if not isinstance(result4, kogane.ToolAmbiguous):
             failures.append(f"expected a second clarify (which app) when neither "
                              f"is known, got {result4!r}")
+        elif (result4.tool, result4.param) != ("start_call", "app"):
+            failures.append(f"wrong tool/param on the app ambiguity: "
+                             f"{(result4.tool, result4.param)}")
     finally:
         kogane.os.startfile = orig_startfile
         kogane.DB_PATH = orig_db_path

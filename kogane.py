@@ -131,7 +131,7 @@ from kogane_animation import (
 )
 
 # ── CONFIG ────────────────────────────────────────────────────────────
-BUILD_TAG    = "v10.06.1 2026-08-10"
+BUILD_TAG    = "v10.07 2026-08-11"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 HOTKEY       = "ctrl+space"
 HOTKEY_SNIP  = "ctrl+shift+s"
@@ -2473,7 +2473,19 @@ def tool_open_app(name: str, original_query: str = "") -> "str | ToolAmbiguous":
     alias_target = _APP_ALIASES.get(name.strip().lower())
     if alias_target is not None:
         result = _launch_app_target(alias_target, name)
-        return result if result is not None else _app_not_found_message(name)
+        if result is not None:
+            return result
+        # ALIAS FALL-THROUGH (PRE-CHECK finding, "open code"): the alias
+        # used to dead-end here on ANY failure (startfile + shell both
+        # missed) with a bare not-found reply built purely from difflib
+        # string-shape — never trying the real app index or the semantic
+        # resolver, so a stale/PATH-dependent alias (e.g. "code" when the
+        # VS Code CLI isn't on this machine's PATH) could permanently
+        # mask a real, indexed install. Same standard as a plain string-
+        # match miss below: one more real resolution attempt before
+        # giving up, never a silent dead end.
+        print(f"[Kogane] open_app: alias {name!r} -> {alias_target!r} failed — "
+              f"falling through to index/semantic resolution", flush=True)
 
     index_target, index_hits = _resolve_app_index(name)
     if index_target == "AMBIGUOUS":
@@ -6239,6 +6251,17 @@ def _match_site_search_fastpath(text: str):
 def _build_site_search_url(site_key: str, query: str) -> str:
     return SEARCH_URLS[site_key].format(q=quote_plus(query))
 
+def _site_homepage_url(site_key: str) -> str:
+    """Plain scheme+domain, derived from SEARCH_URLS itself (no second
+    dict to fall out of sync) — the FIX B degrade target for
+    site_search's own "search for what?" ask once the per-conversation
+    clarify budget is spent: no query to guess, so open the site itself
+    rather than ask a third time (pending_queue item 0's unbudgeted-ask
+    gap, closed the same way compose_email's own budget exhaustion
+    already degrades to a sensible action instead of re-asking)."""
+    parsed = _uparse.urlparse(SEARCH_URLS[site_key])
+    return f"{parsed.scheme}://{parsed.netloc}"
+
 # ── LATEST VIDEO — act, don't offer ─────────────────────────────────────
 # The reported bug: "open ksi's most recent youtube video" matched the
 # system prompt's general "YouTube channels are youtube.com/@<name>"
@@ -6841,12 +6864,24 @@ def tool_start_call(contact_or_number: str, app: str | None = None) -> str:
                                     (app or "").strip().lower())
     if not chosen:
         chosen = _CALL_APP_ALIASES.get((contact or {}).get("preferred_app", ""), "")
+    assumed_label = None
     if not chosen:
-        return _request_clarify(
-            "start_call", "app",
-            f"Which app should I use to call {display_name} — Teams, Skype, "
-            f"Zoom, WhatsApp, or the phone dialer?",
+        # FIX B (one clarification mechanism, not two — this was pending_
+        # queue item 0's other unbudgeted caller): routed through the
+        # SAME shared gate compose_email/start_call's own contact
+        # ambiguity already use, so it's a ClarifyChoice picker (never a
+        # bare text ask the model has to relay) AND respects the same
+        # per-conversation budget — spent, it acts on the first option
+        # with the assumption disclosed, never a silent guess and never
+        # an unbounded re-ask loop.
+        decision, payload = _uncertainty_gate(
+            "start_call", "app", ["Teams", "Skype", "Zoom", "WhatsApp", "Phone"],
+            f"Which app should I use to call {display_name}?",
             {"contact_or_number": target})
+        if decision == "ask":
+            return payload
+        chosen = _CALL_APP_ALIASES[payload.casefold()]
+        assumed_label = payload
     if chosen not in _CALL_APP_TIER:
         return (f"I don't know how to call through '{app}' — try teams, skype, "
                 f"zoom, whatsapp, or phone.")
@@ -6864,12 +6899,13 @@ def tool_start_call(contact_or_number: str, app: str | None = None) -> str:
     except Exception as exc:
         return f"Could not launch {_CALL_APP_LABELS[chosen]}: {_fmt_err(exc)}"
     tag = _format_verify_tag("file", None, None, before)
+    assume_note = f"Assuming {assumed_label} — " if assumed_label else ""
     if assisted:
-        return (f"{_OK_PREFIX}Opened your WhatsApp chat with {display_name}. "
-                f"Tap the call button to ring them." + tag)
+        return (f"{_OK_PREFIX}{assume_note}Opened your WhatsApp chat with "
+                f"{display_name}. Tap the call button to ring them." + tag)
     zoom_note = " (starts a meeting — Zoom has no direct 1:1 dial)" if chosen == "zoom" else ""
-    return (f"{_OK_PREFIX}Starting a {_CALL_APP_LABELS[chosen]} call with "
-            f"{display_name}.{zoom_note}" + tag)
+    return (f"{_OK_PREFIX}{assume_note}Starting a {_CALL_APP_LABELS[chosen]} call "
+            f"with {display_name}.{zoom_note}" + tag)
 
 def tool_add_contact(name: str, phone: str = "", email: str = "",
                       preferred_app: str = "") -> str:
@@ -8687,7 +8723,7 @@ def _run_tool(name: str, args: dict, status_cb, reminder_cb, user_message: str =
               files_out: list | None = None, music_gated: bool = False,
               assumption_out: list | None = None, undo_out: list | None = None,
               verify_out: list | None = None, display_out: list | None = None,
-              is_compound: bool = False) -> str:
+              is_compound: bool = False) -> "str | ToolAmbiguous":
     print(f"[Kogane] tool call: {name}({_redact_contact_args(name, args)})", flush=True)
     pre_status = _TOOL_PRE_STATUS.get(name)
     if pre_status:
@@ -8882,8 +8918,28 @@ def _run_tool(name: str, args: dict, status_cb, reminder_cb, user_message: str =
         query = str(args.get("query_answer", "")).strip()
         if not query:
             label = _SEARCH_SITE_LABELS.get(site_key, site_key.title() or "that site")
-            result = _request_clarify("site_search", "query",
-                                       f"Search {label} for what?", {"site_key": site_key})
+            # UNBUDGETED CLARIFY ASK (pending_queue item 0): a search
+            # query has no candidate list to guess from (unlike
+            # open_app/compose_email/start_call — nothing for
+            # ClarifyChoice to show), so it stays a free-text ask, but it
+            # must still respect the SAME per-conversation budget as
+            # every other clarify caller — never a re-ask forever.
+            if _clarify_budget_exhausted(_active_conv_id):
+                print(f"[Kogane] site_search: clarify budget spent — opening "
+                      f"{label}'s homepage instead of asking again", flush=True)
+                opened = tool_open_url(_site_homepage_url(site_key))
+                # Same "Assuming X — " splice open_app/start_call use:
+                # keep tool_open_url's own [VERIFY:...] tag intact, just
+                # lead with why there's no search results page this time.
+                if opened.startswith(_OK_PREFIX):
+                    result = (f"{_OK_PREFIX}I still don't have a search term — "
+                              f"opening {label} so you can search from there. "
+                              + opened[len(_OK_PREFIX):])
+                else:
+                    result = opened
+            else:
+                result = _request_clarify("site_search", "query",
+                                           f"Search {label} for what?", {"site_key": site_key})
         else:
             result = tool_open_url(_build_site_search_url(site_key, query))
     elif name == "send_email":
@@ -8935,6 +8991,16 @@ def _run_tool(name: str, args: dict, status_cb, reminder_cb, user_message: str =
         result = tool_start_call(contact_arg, app_arg)
     else:
         result = f"Unknown tool: {name}"
+    if isinstance(result, ToolAmbiguous):
+        # STRUCTURAL AMBIGUOUS-RESULT CONTRACT (ClarifyChoice): every tag-
+        # popping helper below assumes a str — a ToolAmbiguous must never
+        # reach them (TypeError inside _run_tool itself, before ANY
+        # caller — including the round loop's own isinstance() check —
+        # ever gets the result back; this was the actual "open studio"
+        # crash, not a fast-path bypass). Returned as-is; every caller of
+        # _run_tool must isinstance()-check its return (see
+        # test_ambiguous_consumer_allowlist).
+        return result
     result, _tagged_paths = _pop_file_tags(result)
     if _tagged_paths and files_out is not None:
         files_out.extend(_tagged_paths)
@@ -9882,17 +9948,23 @@ def _uncertainty_gate(tool_name: str, param: str, candidates: list,
     of its own; the caller already did the matching).
 
     Returns (decision, payload):
-      ("miss", None)          — no candidates; caller's existing honest
-                                 miss wording applies
-      ("act", candidates[0])  — exactly one candidate, OR 2+ but the
-                                 question budget is spent — caller acts
-                                 on this one and MUST disclose it as an
-                                 assumption in the reply
-      ("ask", marker_string)  — 2-5 candidates and budget available;
-                                 caller returns marker_string AS THE
-                                 TOOL RESULT verbatim — arms a real chip
-                                 picker (candidates + "Something else")
-                                 via _request_clarify
+      ("miss", None)             — no candidates; caller's existing
+                                    honest miss wording applies
+      ("act", candidates[0])     — exactly one candidate, OR 2+ but the
+                                    question budget is spent — caller
+                                    acts on this one and MUST disclose it
+                                    as an assumption in the reply
+      ("ask", ToolAmbiguous(…))  — 2-5 candidates and budget available;
+                                    caller returns the ToolAmbiguous AS
+                                    THE TOOL RESULT verbatim (FIX B: ONE
+                                    clarification mechanism, not two —
+                                    every _uncertainty_gate caller
+                                    (open_app's semantic branch,
+                                    compose_email/start_call's contact
+                                    ambiguity, start_call's app ask) now
+                                    gets a real ClarifyChoice picker,
+                                    never a bracket tag the model has to
+                                    relay verbatim to render at all).
     """
     if not candidates:
         return ("miss", None)
@@ -9903,10 +9975,12 @@ def _uncertainty_gate(tool_name: str, param: str, candidates: list,
               f"acting on best candidate {candidates[0]!r} instead of asking",
               flush=True)
         return ("act", candidates[0])
-    picker_options = list(candidates[:5]) + ["Something else"]
-    marker = _request_clarify(tool_name, param, question, other_args,
-                               options=picker_options)
-    return ("ask", marker)
+    conv_id = _active_conv_id
+    _clarify_asks_by_conv[conv_id] = _clarify_asks_by_conv.get(conv_id, 0) + 1
+    print(f"[Kogane] clarify ask (ClarifyChoice): {tool_name}.{param}", flush=True)
+    picker_candidates = [{"label": c, "secondary": "", "value": c}
+                          for c in candidates[:5]]
+    return ("ask", ToolAmbiguous(tool_name, param, question, picker_candidates, other_args))
 
 # ── CLARIFY CHOICE (structural ambiguous-RESULT picker) ─────────────────
 # Distinct from both _pending_confirm and _pending_clarify above: those
@@ -9945,6 +10019,34 @@ class ToolAmbiguous:
 # the panel being hidden (never left armed for an unrelated later
 # message to stumble into).
 _pending_clarify_choice: dict | None = None  # {"tool","param","prompt","candidates","other_args","created_at"}
+
+def _arm_ambiguous_choice(raw_result, tool_name: str):
+    """Shared by every round-loop call site that hands _run_tool's raw
+    return straight to the model as a tool-role message (queued
+    play_music included — FIX A: fast paths included, not just the
+    primary tool-call branch): arms _pending_clarify_choice in code and
+    swaps in a plain instruction string in place of the raw
+    ToolAmbiguous, so the round loop continues normally exactly as if
+    this had been an ordinary (if unfinished) tool result. A no-op
+    (returns raw_result unchanged) when raw_result isn't ambiguous."""
+    global _pending_clarify_choice
+    if not isinstance(raw_result, ToolAmbiguous):
+        return raw_result
+    _pending_clarify_choice = {
+        "tool": raw_result.tool, "param": raw_result.param,
+        "prompt": raw_result.prompt,
+        "candidates": raw_result.candidates,
+        "other_args": raw_result.other_args,
+        "created_at": datetime.now(),
+    }
+    print(f"[Kogane] structural ambiguous: {raw_result.tool}."
+          f"{raw_result.param} ({len(raw_result.candidates)} "
+          f"candidates) — picker armed, model never asked",
+          flush=True)
+    return (f"Multiple matches for the player to choose from are "
+            f"now shown on screen as a picker. Do not guess, do "
+            f"not ask which one, and do not call "
+            f"{tool_name} again this turn.")
 
 # Buckets a "what time?" clarify chip (or a typed word matching one) maps
 # to — Morning/Afternoon/Tonight are literal, common-sense anchors; an
@@ -10905,6 +11007,12 @@ interrupt, not merely hiding the UI."""
                                                 undo_out=undo_out, verify_out=verify_out,
                                                 display_out=display_out,
                                                 is_compound=_turn_is_compound)
+                        # FIX A: play_music doesn't return ToolAmbiguous today
+                        # (pending_queue item 1 — not wired yet), but _run_tool
+                        # can now return it structurally for ANY tool, and this
+                        # call site feeds raw_result straight to _strip_ok below
+                        # with no guard of its own — fail-safe per rule 12.
+                        raw_result = _arm_ambiguous_choice(raw_result, tc.function.name)
                         result = _strip_ok(raw_result)
                         executed[key] = raw_result
                         actions_log.append(f"{tc.function.name}: {result[:100]}")
@@ -10942,34 +11050,16 @@ interrupt, not merely hiding the UI."""
                                             assumption_out=assumptions_out, undo_out=undo_out,
                                             verify_out=verify_out, display_out=display_out,
                                             is_compound=_turn_is_compound)
-                    if isinstance(raw_result, ToolAmbiguous):
-                        # STRUCTURAL AMBIGUOUS-RESULT CONTRACT (ClarifyChoice):
-                        # armed here, in code, the instant the tool returns
-                        # it — never gated on anything the model says or
-                        # writes next (CLAUDE.md rule 11/14). The turn is
-                        # NOT aborted: a plain instruction string replaces
-                        # the raw result so the round loop continues
-                        # normally — a later segment in a compound turn
-                        # still gets its own round via the existing
-                        # machinery below, exactly as if this had been an
-                        # ordinary (if unfinished) tool result.
-                        global _pending_clarify_choice
-                        _pending_clarify_choice = {
-                            "tool": raw_result.tool, "param": raw_result.param,
-                            "prompt": raw_result.prompt,
-                            "candidates": raw_result.candidates,
-                            "other_args": raw_result.other_args,
-                            "created_at": datetime.now(),
-                        }
-                        print(f"[Kogane] structural ambiguous: {raw_result.tool}."
-                              f"{raw_result.param} ({len(raw_result.candidates)} "
-                              f"candidates) — picker armed, model never asked",
-                              flush=True)
-                        raw_result = (
-                            f"Multiple matches for the player to choose from are "
-                            f"now shown on screen as a picker. Do not guess, do "
-                            f"not ask which one, and do not call "
-                            f"{tc.function.name} again this turn.")
+                    # STRUCTURAL AMBIGUOUS-RESULT CONTRACT (ClarifyChoice):
+                    # armed here, in code, the instant the tool returns it —
+                    # never gated on anything the model says or writes next
+                    # (CLAUDE.md rule 11/14). The turn is NOT aborted: a plain
+                    # instruction string replaces the raw result so the round
+                    # loop continues normally — a later segment in a compound
+                    # turn still gets its own round via the existing machinery
+                    # below, exactly as if this had been an ordinary (if
+                    # unfinished) tool result.
+                    raw_result = _arm_ambiguous_choice(raw_result, tc.function.name)
                     result = _strip_ok(raw_result)
                     executed[key] = raw_result
                     actions_log.append(f"{tc.function.name}: {result[:100]}")
@@ -12648,9 +12738,17 @@ class ClarifyChoice(_KeyboardFocusMixin, QWidget):
     OPTIONS COME FROM THE CALLER'S CANDIDATE DATA ONLY: this widget takes
     a plain list of {"label","secondary"} dicts and never invents,
     reorders, or edits what it's given — the model has no channel into
-    this widget at all, by construction."""
+    this widget at all, by construction.
+
+    FIX D: a trailing "Something else — type it" row is always appended
+    (never counted in the 2-5 assert below — it's not a candidate, it's
+    the escape hatch when none of the real candidates are right).
+    Selecting it emits type_requested instead of chosen; the caller
+    treats the player's next typed message as the corrected request,
+    same as a real pick — see _on_clarify_choice_type_it."""
     chosen = pyqtSignal(int)      # index into the options list passed in
     dismissed = pyqtSignal()
+    type_requested = pyqtSignal()
 
     def __init__(self, prompt: str, options: list, parent=None):
         super().__init__(parent)
@@ -12660,6 +12758,7 @@ class ClarifyChoice(_KeyboardFocusMixin, QWidget):
         self._rows = []
         self._selected_index = 0
         self._resolved = False
+        self._type_it_index = len(options)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 4, 4, 4)
@@ -12678,6 +12777,10 @@ class ClarifyChoice(_KeyboardFocusMixin, QWidget):
             row.clicked.connect(lambda checked=False, idx=i: self._resolve(idx))
             lay.addWidget(row)
             self._rows.append(row)
+        type_row = _ChoiceRow(self._type_it_index, "Something else — type it")
+        type_row.clicked.connect(lambda checked=False: self._resolve(self._type_it_index))
+        lay.addWidget(type_row)
+        self._rows.append(type_row)
         self._rows[0].set_selected(True)
 
     def _resolve(self, index: int):
@@ -12685,7 +12788,10 @@ class ClarifyChoice(_KeyboardFocusMixin, QWidget):
             return
         self._resolved = True
         self.setEnabled(False)
-        self.chosen.emit(index)
+        if index == self._type_it_index:
+            self.type_requested.emit()
+        else:
+            self.chosen.emit(index)
 
     def _dismiss(self):
         if self._resolved:
@@ -14475,11 +14581,30 @@ class KoganeWindow(QWidget):
             self._active_confirm_bar = None
 
     # ── CLARIFY PROMPT (P4) ──────────────────────────────────────────────
-    def _render_direct_tool_result(self, raw_result: str):
+    def _render_direct_tool_result(self, raw_result):
         """Same marker-popping + rendering _on_reply does for a model-
         driven reply, reused for a result that came from a DIRECT tool
         call (a clarify chip/typed answer/ClarifyChoice pick) — never
-        round-tripped through the model."""
+        round-tripped through the model.
+
+        FIX A (structural ambiguous-result contract, fast paths
+        included): every direct-result caller funnels through here, so
+        the ToolAmbiguous guard lives in exactly one place instead of
+        being repeated at each call site — a re-arm with no bubble text,
+        same convention _on_clarify_choice_selected's own (rare) re-arm
+        case already used."""
+        if isinstance(raw_result, ToolAmbiguous):
+            global _pending_clarify_choice
+            _pending_clarify_choice = {
+                "tool": raw_result.tool, "param": raw_result.param,
+                "prompt": raw_result.prompt, "candidates": raw_result.candidates,
+                "other_args": raw_result.other_args, "created_at": datetime.now(),
+            }
+            print(f"[Kogane] structural ambiguous: {raw_result.tool}."
+                  f"{raw_result.param} ({len(raw_result.candidates)} "
+                  f"candidates) — picker armed, model never asked", flush=True)
+            self._add_clarify_choice()
+            return
         text, tagged_paths = _pop_file_tags(raw_result)
         text, assumption_text = _pop_assume_tag(text)
         text, undo_ref = _pop_undo_tag(text)
@@ -14553,6 +14678,7 @@ class KoganeWindow(QWidget):
         picker = ClarifyChoice(pending["prompt"], options)
         picker.chosen.connect(self._on_clarify_choice_selected)
         picker.dismissed.connect(self._on_clarify_choice_dismissed)
+        picker.type_requested.connect(self._on_clarify_choice_type_it)
         self._add_row(picker, rest_gap=self._GAP_SPEAKER_CHANGE)
         self._active_clarify_choice = picker
         picker.setFocus()
@@ -14585,34 +14711,53 @@ class KoganeWindow(QWidget):
         candidate = pending["candidates"][index]
         print(f"[Kogane] clarify choice: {pending['tool']}.{pending['param']} = "
               f"{candidate['label']!r}", flush=True)
-        if pending["tool"] == "open_app":
-            # RESUME: tool_open_app's own original_query branch launches
-            # the EXACT picked target and writes the resolved-alias cache
-            # — never a guess, so this is the ONLY place that cache gets
-            # written for an ambiguous name (dismiss/Esc never call the
-            # tool at all).
-            result = tool_open_app(
-                candidate["value"],
-                original_query=pending["other_args"].get("original_query", ""))
-        else:
-            result = f"Unknown clarify-choice tool: {pending['tool']}"
-        if isinstance(result, ToolAmbiguous):
-            # Extremely unlikely (the resumed call used an exact index
-            # key, not free text) but never crash on it — re-arm fresh
-            # rather than pass a non-string into the tag-popping path.
-            _pending_clarify_choice = {
-                "tool": result.tool, "param": result.param, "prompt": result.prompt,
-                "candidates": result.candidates, "other_args": result.other_args,
-                "created_at": datetime.now(),
-            }
-            self._add_clarify_choice()
-            return
+        # GENERALIZED RESUME (FIX B: one clarification mechanism for
+        # every _uncertainty_gate caller, not an open_app special case):
+        # the SAME {param}_answer convention _on_clarify_option already
+        # uses for the old chip prompt — _run_tool's own per-tool branch
+        # (open_app's name_answer, compose_email's to_answer, start_call's
+        # contact_answer/app_answer) resolves it from there, including
+        # open_app's own original_query cache-write, unchanged. A result
+        # that's STILL ambiguous (e.g. the typed answer is itself a tie)
+        # re-arms cleanly via _render_direct_tool_result's own guard —
+        # no separate handling needed here.
+        merged_args = dict(pending["other_args"])
+        merged_args[f"{pending['param']}_answer"] = candidate["value"]
+        assumption_out, undo_out = [], []
+        result = _run_tool(pending["tool"], merged_args, self._on_tool_status,
+                            self._on_reminder_requested,
+                            assumption_out=assumption_out, undo_out=undo_out)
         self._render_direct_tool_result(result)
 
     def _on_clarify_choice_dismissed(self):
         cancelled = self._cancel_pending_clarify_choice("dismissed")
         if cancelled:
             self._add_status("No selection made — nothing opened.")
+
+    def _on_clarify_choice_type_it(self):
+        """FIX D: "none of these" — hands off to the SAME deterministic
+        text-answer resume _pending_clarify already uses (P4): the
+        player's NEXT message is treated as the corrected request and
+        resolved in code via _dispatch's own PENDING-INTENT handling,
+        never routed through the model, and cached as a resolved alias
+        exactly like a real pick (open_app's own original_query branch
+        does that unconditionally — see tool_open_app). No ClarifyPrompt
+        widget renders here (nothing popped a [NEED_PARAM] tag) — the
+        composer placeholder alone is the cue."""
+        global _pending_clarify_choice, _pending_clarify
+        pending = _pending_clarify_choice
+        if pending is None:
+            return   # stale (already resolved/cancelled) — no-op
+        _pending_clarify_choice = None
+        self._active_clarify_choice = None
+        print(f"[Kogane] clarify choice: {pending['tool']}.{pending['param']} = "
+              f"type-it requested", flush=True)
+        _pending_clarify = {"tool": pending["tool"], "param": pending["param"],
+                             "prompt": pending["prompt"], "options": [],
+                             "other_args": pending["other_args"],
+                             "created_at": datetime.now()}
+        self._input.setPlaceholderText("Type what you meant…")
+        self._input.setFocus()
 
     # ── STOP / REGENERATE (F0) ───────────────────────────────────────────
     def _add_interrupted_meta(self, original_text: str | None):
@@ -15217,7 +15362,11 @@ class KoganeWindow(QWidget):
                     result = _run_tool(pending["tool"], merged_args, self._on_tool_status,
                                         self._on_reminder_requested,
                                         assumption_out=assumption_out, undo_out=undo_out)
-                    if "didn't catch a time" in result:
+                    # FIX A: `result` can now be a ToolAmbiguous (e.g. a
+                    # FIX D typed answer that's itself still a tie) — the
+                    # "in" check below requires a str, so it must run
+                    # only on the ordinary-string branch.
+                    if isinstance(result, str) and "didn't catch a time" in result:
                         # Still ambiguous — re-arm so the player can just retry.
                         _pending_clarify = pending
                     self._render_direct_tool_result(result)
@@ -15564,6 +15713,11 @@ class KoganeWindow(QWidget):
         def fn(status_cb, reminder_cb, chunk_cb, _t=text, _entity=entity, _oq=original_query):
             conversation_history.append({"role": "user", "content": _t})
             result = tool_open_app(_entity, original_query=_oq)
+            # FIX A: a corrected name ("no, I meant X") can itself resolve
+            # ambiguously (e.g. X is still a tie) — this fast path bypasses
+            # _run_tool entirely, so it needs its own guard rather than
+            # relying on _run_tool's (see _arm_ambiguous_choice's note).
+            result = _arm_ambiguous_choice(result, "open_app")
             return _finalize_turn_reply(_strip_ok(result), _t, [], [],
                                          turn_tool_calls=[("open_app", result)],
                                          path="fastpath", raw_for_log=result)
@@ -15796,6 +15950,25 @@ class KoganeWindow(QWidget):
             conversation_history.append({"role": "user", "content": text})
             if query is None:
                 label = _SEARCH_SITE_LABELS.get(site_key, site_key.title())
+                # UNBUDGETED CLARIFY ASK (pending_queue item 0), same fix
+                # as _run_tool's own site_search resume branch — a search
+                # query has no candidate list to offer, so it can't become
+                # a ClarifyChoice picker, but it still must respect the
+                # shared per-conversation budget rather than risk asking
+                # forever across repeated bare "search <site>" turns.
+                if _clarify_budget_exhausted(_active_conv_id):
+                    print(f"[Kogane] site_search: clarify budget spent — opening "
+                          f"{label}'s homepage instead of asking again", flush=True)
+                    opened = tool_open_url(_site_homepage_url(site_key))
+                    if opened.startswith(_OK_PREFIX):
+                        reply = (f"{_OK_PREFIX}I still don't have a search term — "
+                                 f"opening {label} so you can search from there. "
+                                 + opened[len(_OK_PREFIX):])
+                    else:
+                        reply = opened
+                    return _finalize_turn_reply(_strip_ok(reply), text, [], [],
+                                                 turn_tool_calls=[("open_url", reply)],
+                                                 path="fastpath", raw_for_log=reply)
                 reply = _request_clarify("site_search", "query",
                                           f"Search {label} for what?", {"site_key": site_key})
                 return _finalize_turn_reply(reply, text, [], [], path="fastpath")
