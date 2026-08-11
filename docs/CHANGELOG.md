@@ -4,7 +4,7 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
-- **v10.06.1** · `PENDING` · FIX B THRESHOLD HARDENED (review finding on
+- **v10.06.1** · `b7af428` · FIX B THRESHOLD HARDENED (review finding on
   v10.06's own _clause_satisfied_by_result: the ANY-shared-word rescue
   was itself a false-positive risk — "open spotify" and "open my
   spotify playlist doc" share 'spotify', but the second clause also
