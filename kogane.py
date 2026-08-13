@@ -131,7 +131,7 @@ from kogane_animation import (
 )
 
 # ── CONFIG ────────────────────────────────────────────────────────────
-BUILD_TAG    = "v10.07 2026-08-11"
+BUILD_TAG    = "v10.08 2026-08-13"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 HOTKEY       = "ctrl+space"
 HOTKEY_SNIP  = "ctrl+shift+s"
@@ -1529,6 +1529,7 @@ def _user_facing_error(exc: Exception) -> str:
 # snip overlay) is requested via callback/sentinel instead of done here.
 
 _SNIP_SENTINEL = "__KOGANE_SNIP__"
+_AMBIGUOUS_SENTINEL = "__KOGANE_AMBIGUOUS__"
 
 # Uniform success marker for ACTION_TOOLS (see that set below): a tool
 # prefixes its OWN return string with this the moment — and only the
@@ -10020,18 +10021,22 @@ class ToolAmbiguous:
 # message to stumble into).
 _pending_clarify_choice: dict | None = None  # {"tool","param","prompt","candidates","other_args","created_at"}
 
-def _arm_ambiguous_choice(raw_result, tool_name: str):
-    """Shared by every round-loop call site that hands _run_tool's raw
-    return straight to the model as a tool-role message (queued
-    play_music included — FIX A: fast paths included, not just the
-    primary tool-call branch): arms _pending_clarify_choice in code and
-    swaps in a plain instruction string in place of the raw
-    ToolAmbiguous, so the round loop continues normally exactly as if
-    this had been an ordinary (if unfinished) tool result. A no-op
-    (returns raw_result unchanged) when raw_result isn't ambiguous."""
+def _arm_ambiguous_choice(raw_result, tool_name: str) -> bool:
+    """Shared by every call site that hands _run_tool's raw return to a
+    caller that might feed it to the model (queued play_music included —
+    fast paths included, not just the primary tool-call branch): arms
+    _pending_clarify_choice in code the instant raw_result is a
+    ToolAmbiguous. Returns True when it armed — the caller MUST end the
+    turn immediately (return _AMBIGUOUS_SENTINEL, same shape as
+    _SNIP_SENTINEL) rather than feed anything to the model: the model
+    must never see an ambiguous result, so it can never narrate one
+    (FIX A — a prior version swapped in an instruction string and let
+    the round loop continue, which bought an extra, unnecessary model
+    round that had nothing real to report). Returns False (a no-op) when
+    raw_result isn't ambiguous, in which case it's untouched."""
     global _pending_clarify_choice
     if not isinstance(raw_result, ToolAmbiguous):
-        return raw_result
+        return False
     _pending_clarify_choice = {
         "tool": raw_result.tool, "param": raw_result.param,
         "prompt": raw_result.prompt,
@@ -10043,10 +10048,7 @@ def _arm_ambiguous_choice(raw_result, tool_name: str):
           f"{raw_result.param} ({len(raw_result.candidates)} "
           f"candidates) — picker armed, model never asked",
           flush=True)
-    return (f"Multiple matches for the player to choose from are "
-            f"now shown on screen as a picker. Do not guess, do "
-            f"not ask which one, and do not call "
-            f"{tool_name} again this turn.")
+    return True
 
 # Buckets a "what time?" clarify chip (or a typed word matching one) maps
 # to — Morning/Afternoon/Tonight are literal, common-sense anchors; an
@@ -11011,8 +11013,13 @@ interrupt, not merely hiding the UI."""
                         # (pending_queue item 1 — not wired yet), but _run_tool
                         # can now return it structurally for ANY tool, and this
                         # call site feeds raw_result straight to _strip_ok below
-                        # with no guard of its own — fail-safe per rule 12.
-                        raw_result = _arm_ambiguous_choice(raw_result, tc.function.name)
+                        # with no guard of its own — fail-safe per rule 12. A
+                        # confirmed arm means the model must never see this
+                        # result — end the turn now, same shape as
+                        # _SNIP_SENTINEL (see _arm_ambiguous_choice's note).
+                        if _arm_ambiguous_choice(raw_result, tc.function.name):
+                            conversation_history[-1] = {"role": "user", "content": user_visible}
+                            return _AMBIGUOUS_SENTINEL
                         result = _strip_ok(raw_result)
                         executed[key] = raw_result
                         actions_log.append(f"{tc.function.name}: {result[:100]}")
@@ -11053,13 +11060,17 @@ interrupt, not merely hiding the UI."""
                     # STRUCTURAL AMBIGUOUS-RESULT CONTRACT (ClarifyChoice):
                     # armed here, in code, the instant the tool returns it —
                     # never gated on anything the model says or writes next
-                    # (CLAUDE.md rule 11/14). The turn is NOT aborted: a plain
-                    # instruction string replaces the raw result so the round
-                    # loop continues normally — a later segment in a compound
-                    # turn still gets its own round via the existing machinery
-                    # below, exactly as if this had been an ordinary (if
-                    # unfinished) tool result.
-                    raw_result = _arm_ambiguous_choice(raw_result, tc.function.name)
+                    # (CLAUDE.md rule 11/14). FIX A: the turn IS aborted,
+                    # right here, before any further model round — same
+                    # shape as the view_screen/_SNIP_SENTINEL return just
+                    # above. The model must never see an ambiguous result,
+                    # so it can never narrate one; a compound turn's other,
+                    # still-unaddressed clause is picked up fresh once the
+                    # player resolves the picker and sends their next
+                    # message, same as any other interrupted turn.
+                    if _arm_ambiguous_choice(raw_result, tc.function.name):
+                        conversation_history[-1] = {"role": "user", "content": user_visible}
+                        return _AMBIGUOUS_SENTINEL
                     result = _strip_ok(raw_result)
                     executed[key] = raw_result
                     actions_log.append(f"{tc.function.name}: {result[:100]}")
@@ -12651,6 +12662,13 @@ class ClarifyPrompt(QWidget):
         chip_row.addStretch()
         lay.addLayout(chip_row)
 
+# FIX B (PICKER NEVER RENDERED, round 2): the pixel budget a _ChoiceRow's
+# secondary line actually gets — PANEL_W minus the transcript's own
+# margins, this row's own margins/spacing, and the numbered column —
+# eliding against the REAL available width (not just PANEL_W) is what
+# actually keeps a long install path from widening the fixed-size panel.
+_CHOICE_SECONDARY_MAX_W = PANEL_W - 32 - 28 - 20 - 16
+
 # ── CLARIFY CHOICE (structural ambiguous-result picker) ─────────────────
 class _ChoiceRow(QWidget):
     """One numbered row inside ClarifyChoice: primary label + optional
@@ -12691,11 +12709,20 @@ class _ChoiceRow(QWidget):
         )
         text_col.addWidget(primary)
         if secondary:
-            sec = QLabel(secondary)
+            # FIX B: elide middle, not right — both ends of a path (drive
+            # letter, filename) carry information. The row's width is
+            # bounded by the panel, never the reverse; full text stays
+            # reachable via tooltip.
+            fm = QFontMetrics(_px_font(FS_SMALL))
+            elided = fm.elidedText(secondary, Qt.ElideMiddle, _CHOICE_SECONDARY_MAX_W)
+            sec = QLabel(elided)
             sec.setStyleSheet(
                 f"color: {P.text_muted}; background: transparent;"
                 f"font: {FS_SMALL}px {_font_stack()};"
             )
+            sec.setMaximumWidth(_CHOICE_SECONDARY_MAX_W)
+            if elided != secondary:
+                sec.setToolTip(secondary)
             text_col.addWidget(sec)
         lay.addLayout(text_col)
         lay.addStretch()
@@ -15716,8 +15743,12 @@ class KoganeWindow(QWidget):
             # FIX A: a corrected name ("no, I meant X") can itself resolve
             # ambiguously (e.g. X is still a tie) — this fast path bypasses
             # _run_tool entirely, so it needs its own guard rather than
-            # relying on _run_tool's (see _arm_ambiguous_choice's note).
-            result = _arm_ambiguous_choice(result, "open_app")
+            # relying on _run_tool's (see _arm_ambiguous_choice's note). No
+            # model is even involved on this path, but the same rule
+            # applies: never show the instruction text as a reply — end
+            # the turn and let the picker speak for itself.
+            if _arm_ambiguous_choice(result, "open_app"):
+                return _AMBIGUOUS_SENTINEL
             return _finalize_turn_reply(_strip_ok(result), _t, [], [],
                                          turn_tool_calls=[("open_app", result)],
                                          path="fastpath", raw_for_log=result)
@@ -16011,6 +16042,15 @@ class KoganeWindow(QWidget):
         if reply == _SNIP_SENTINEL:
             # keep locked — the snip flow will unlock on completion/cancel
             self._start_snip(from_tool=True)
+            return
+        if reply == _AMBIGUOUS_SENTINEL:
+            # FIX A: the turn ended the instant the picker armed — no
+            # model text was ever generated (see _arm_ambiguous_choice's
+            # note), so there is nothing to sanitize or render as a
+            # narration bubble, only the picker itself.
+            self._set_thinking(False)
+            self._add_clarify_choice()
+            self._log_turn_telemetry()
             return
         self._set_thinking(False)
         reply, file_paths = _pop_file_tags(reply)

@@ -147,6 +147,9 @@ extraction test). Commit. Bump BUILD_TAG.
 
 1. X1 from docs/parity_workflow.md — frontier model on escalated turns.
    Highest single intelligence gain in the project, roughly $4/month.
+   EVIDENCE (v10.08 live pass, not fixed there — logged for X1's own
+   item 4 CACHING to pick up): t_first_token=1864ms with cache 32/2967
+   input tokens on a single request — near-zero prompt-cache hits.
 2. Runbook 5.1 full regression.
 3. V1 from docs/parity_workflow.md — native-resolution tiling. The real
    screen-reading gap.

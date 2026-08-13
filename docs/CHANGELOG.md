@@ -4,6 +4,54 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
+- **v10.08** · `(pending)` · CLARIFYCHOICE PICKER, ROUND 2 — THREE LIVE-USE
+  GAPS (v10.07 got the picker rendering and the selection round-trip
+  working — log confirmed "clarify choice: open_app.name = 'Roblox
+  Studio'" with a correct name_answer re-run — but three problems
+  survived the live pass).
+  PRE-CHECK found: (1) `_arm_ambiguous_choice` armed the picker but then
+  — by explicit prior design — swapped the ToolAmbiguous for a plain
+  instruction string and let the round loop continue "normally," buying
+  an unnecessary extra model round (~1.4s) with nothing real to report.
+  (2) `_ChoiceRow`'s secondary line was a bare QLabel with no elide/max-
+  width, so a long install path could widen the row past the fixed
+  420px panel. (3) "Need to report.Confirmed." in a pre-sanitizer reply
+  was NOT a tag-based reasoning leak (`strip_leaked_reasoning` only
+  matches `<think>/<thinking>/<reasoning>` tag pairs) — it was the
+  model's own stub output from PRE-CHECK item 1's spurious extra round,
+  which FIX A removes at the root; no sanitizer change made.
+  FIX A — `_arm_ambiguous_choice` now returns bool instead of swapping in
+  text; every caller (both round-loop call sites in `ask_groq`, plus the
+  `_dispatch_open_app_correction` fast path) ends the turn immediately on
+  a confirmed arm, returning a new `_AMBIGUOUS_SENTINEL` — same shape as
+  the existing `_SNIP_SENTINEL` hand-off. `_on_reply` treats it the same
+  way: no `_add_message` (no narration bubble), just `_add_clarify_
+  choice()`. A compound turn's other, still-unaddressed clause is no
+  longer forced through in the same round — it's picked up fresh from the
+  player's next message once they resolve the picker, never silently
+  dropped (rule 12). Two existing tests
+  (`test_round_loop_structural_ambiguous_cannot_be_suppressed`,
+  renamed `test_round_loop_compound_ambiguous_ends_turn_immediately`)
+  updated to assert the new behavior — each now queues only ONE round on
+  the fake client, so a second round being requested at all fails the
+  test. New `test_on_reply_ambiguous_sentinel_no_narration` proves no
+  bubble renders; new `test_choice_row_secondary_elided_middle` is a
+  source-level guard on FIX B below.
+  FIX B — `_ChoiceRow`'s secondary label now elides via `QFontMetrics.
+  elidedText(..., Qt.ElideMiddle, _CHOICE_SECONDARY_MAX_W)` — middle, not
+  right, since both ends of a path carry information — against a real
+  pixel budget derived from `PANEL_W` minus the transcript's own margins,
+  the row's margins/spacing, and the numbered column (not a guessed
+  constant). Full text stays reachable via `setToolTip` when truncation
+  actually happened. Verified live: an 84-char Roblox Studio install path
+  elides to "C:\Program F…udioBeta.exe" (real U+2026 mid-string,
+  confirmed by codepoint), the picker's rendered width stays at 398px —
+  under the 420px panel — and a short path that already fits gets no
+  elision and no pointless tooltip.
+  Logged, not fixed (prompt-cache alignment is X1's own ticket in
+  docs/parity_workflow.md): t_first_token=1864ms with cache 32/2967 input
+  tokens on this session's live pass — near-zero prompt-cache hits.
+  py run_tests.py PASS (73/73 sections). Commit.
 - **v10.07** · `ba30e49` · CLARIFYCHOICE PICKER NEVER RENDERED IN LIVE USE
   (reported bug: "open office" claimed success with no detail, "open
   studio" crashed to "Something went wrong. Try again.", "open code"

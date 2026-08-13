@@ -9571,13 +9571,15 @@ def test_open_app_ambiguous_cache_only_written_by_real_pick(kogane):
 
 
 def test_round_loop_structural_ambiguous_cannot_be_suppressed(kogane):
-    """CLARIFYCHOICE ticket, BUILD 1: the round loop arms
-    _pending_clarify_choice the INSTANT a tool call returns ToolAmbiguous
-    — never gated on what the model says next. Proven by making the
-    model's OWN follow-up text talk right past the ambiguity entirely
-    ('Sure, opening it now!'); the picker must still arm regardless,
-    because nothing about arming it reads that text at all. Also proves
-    the candidate list is exactly what the TOOL decided — the model's
+    """CLARIFYCHOICE ticket: the round loop arms _pending_clarify_choice
+    the INSTANT a tool call returns ToolAmbiguous — never gated on what
+    the model says next. FIX A (PICKER NEVER RENDERED, round 2): arming
+    also ENDS THE TURN immediately, same shape as _SNIP_SENTINEL — the
+    model must never see an ambiguous result, so it can never narrate
+    one. Proven here by queuing only ONE round on the fake client; if
+    ask_groq asked for a second round anyway (the old, buggy behavior),
+    FakeGroqClient would raise on the exhausted queue. Also proves the
+    candidate list is exactly what the TOOL decided — the model's
     tool-call arguments can't add, remove, or reorder a single option."""
     failures = []
     kogane.conversation_history.clear()
@@ -9606,12 +9608,9 @@ def test_round_loop_structural_ambiguous_cannot_be_suppressed(kogane):
             0, id="call_1", name="open_app", arguments=json.dumps({"name": "discord"}))),
         finish_chunk("tool_calls"),
     ]
-    # Deliberately no opener/closer filler words here — this test cares
-    # whether the picker arms regardless of the model's text, not whether
-    # BREVITY BY DEFAULT's filler-strip sanitizer (an unrelated, existing
-    # mechanism) trims a stray "Sure,"/"Let me know" from it.
-    round2 = [text_chunk("Standing by for a pick."), finish_chunk("stop")]
-    kogane.groq_client = FakeGroqClient([round1, round2])
+    # Only one round queued, deliberately: a second round being requested
+    # at all (even with harmless text) is exactly the bug FIX A closes.
+    kogane.groq_client = FakeGroqClient([round1])
     try:
         reply = kogane.ask_groq("open discord", "open discord", _noop, _noop)
         if run_tool_calls != [("open_app", {"name": "discord"})]:
@@ -9626,9 +9625,10 @@ def test_round_loop_structural_ambiguous_cannot_be_suppressed(kogane):
                                  f"candidates verbatim: {pending}")
             if pending["other_args"] != {"original_query": "discord"}:
                 failures.append(f"other_args lost in transit: {pending['other_args']}")
-        if "Standing by for a pick." not in reply:
-            failures.append(f"the model's own synthesis text should still be the "
-                             f"reply body, got {reply!r}")
+        if reply != kogane._AMBIGUOUS_SENTINEL:
+            failures.append(f"ask_groq must return _AMBIGUOUS_SENTINEL and end the "
+                             f"turn — no model round should ever narrate an "
+                             f"ambiguous result, got {reply!r}")
     finally:
         kogane._run_tool, kogane.groq_client = orig_run_tool, orig_client
         kogane._pending_clarify_choice = orig_pending
@@ -9636,15 +9636,18 @@ def test_round_loop_structural_ambiguous_cannot_be_suppressed(kogane):
     return (not failures, "; ".join(failures))
 
 
-def test_round_loop_compound_ambiguous_still_addresses_other_segment(kogane):
-    """BUILD 3 (compound turns): 'open discord and open notepad' — discord
-    is ambiguous (mocked), notepad is a plain unique open. The OTHER
-    segment must still execute (the existing compound machinery, which
-    ClarifyChoice deliberately never bypasses or re-implements), and
-    discord's own tool call must happen EXACTLY ONCE this turn — the
-    round loop never re-runs an ambiguous call just because it didn't
-    resolve to success (idempotency: nothing about seeing ToolAmbiguous
-    triggers a retry)."""
+def test_round_loop_compound_ambiguous_ends_turn_immediately(kogane):
+    """'open discord and open notepad' — discord is ambiguous (mocked).
+    FIX A (PICKER NEVER RENDERED, round 2): the turn ends the INSTANT the
+    ambiguous result comes back, before the model ever gets a further
+    round — so notepad, the compound turn's OTHER segment, must NOT
+    execute this turn (it was never even requested; queuing only one
+    round on the fake client proves it). The player picks a candidate,
+    the picker's own resume runs discord for real, and notepad is picked
+    up fresh from their next message — same as any other interrupted
+    turn, never silently dropped (CLAUDE.md rule 12). discord's own tool
+    call must still happen EXACTLY ONCE (idempotency: nothing about
+    seeing ToolAmbiguous triggers a retry)."""
     failures = []
     kogane.conversation_history.clear()
     orig_run_tool, orig_client = kogane._run_tool, kogane.groq_client
@@ -9674,28 +9677,27 @@ def test_round_loop_compound_ambiguous_still_addresses_other_segment(kogane):
             0, id="call_1", name="open_app", arguments=json.dumps({"name": "discord"}))),
         finish_chunk("tool_calls"),
     ]
-    round2 = [
-        toolcall_chunk(_FakeToolCallDelta(
-            0, id="call_2", name="open_app", arguments=json.dumps({"name": "notepad"}))),
-        finish_chunk("tool_calls"),
-    ]
-    round3 = [text_chunk("Done."), finish_chunk("stop")]
-    kogane.groq_client = FakeGroqClient([round1, round2, round3])
+    # Only one round queued: notepad's tool call and any further model
+    # round must never be requested once discord comes back ambiguous.
+    kogane.groq_client = FakeGroqClient([round1])
     try:
-        kogane.ask_groq("open discord and open notepad", "open discord and open notepad",
-                         _noop, _noop)
+        reply = kogane.ask_groq("open discord and open notepad", "open discord and open notepad",
+                                 _noop, _noop)
         discord_calls = [c for c in run_tool_calls if c[1].get("name") == "discord"]
         notepad_calls = [c for c in run_tool_calls if c[1].get("name") == "notepad"]
         if len(discord_calls) != 1:
             failures.append(f"discord must be attempted exactly once this turn "
                              f"(never retried just for being ambiguous), "
                              f"got {len(discord_calls)}: {run_tool_calls}")
-        if len(notepad_calls) != 1:
-            failures.append(f"the OTHER segment (notepad) must still execute "
-                             f"exactly once, got {len(notepad_calls)}: {run_tool_calls}")
+        if notepad_calls:
+            failures.append(f"notepad must NOT run this turn — the ambiguous "
+                             f"discord call must end the turn before the model "
+                             f"ever gets another round, got {run_tool_calls}")
         if kogane._pending_clarify_choice is None:
             failures.append("discord's ambiguity must still arm the picker even "
                              "inside a compound turn")
+        if reply != kogane._AMBIGUOUS_SENTINEL:
+            failures.append(f"ask_groq must return _AMBIGUOUS_SENTINEL, got {reply!r}")
     finally:
         kogane._run_tool, kogane.groq_client = orig_run_tool, orig_client
         kogane._pending_clarify_choice = orig_pending
@@ -9869,6 +9871,8 @@ class _ClarifyChoiceHarness:
     def _add_clarify_prompt(self, tool_name): pass
     def _add_clarify_choice(self):
         self.clarify_choice_calls += 1
+    def _set_thinking(self, on): pass
+    def _log_turn_telemetry(self): pass
     def _on_tool_status(self, text): pass
     def _on_reminder_requested(self, ms, payload): pass
     def setPlaceholderText(self, text):
@@ -9997,16 +10001,73 @@ def test_clarify_choice_type_it_handoff(kogane):
     return (not failures, "; ".join(failures))
 
 
+def test_on_reply_ambiguous_sentinel_no_narration(kogane):
+    """FIX A (PICKER NEVER RENDERED, round 2): _on_reply must treat
+    _AMBIGUOUS_SENTINEL exactly like _SNIP_SENTINEL — a hand-off, not a
+    reply to render. No model text ever existed for this turn (the round
+    loop returned before any further round), so _add_message must never
+    fire (no narration bubble above the picker) while _add_clarify_choice
+    still renders the picker itself."""
+    failures = []
+    h = _ClarifyChoiceHarness()
+    try:
+        kogane.KoganeWindow._on_reply(h, kogane._AMBIGUOUS_SENTINEL)
+    except Exception as exc:
+        return False, f"_on_reply raised on the ambiguous sentinel: {exc!r}"
+    if h.messages:
+        failures.append(f"no narration bubble should render for an ambiguous "
+                         f"turn — got {h.messages}")
+    if h.clarify_choice_calls != 1:
+        failures.append(f"the picker must still render exactly once, got "
+                         f"{h.clarify_choice_calls} calls")
+    return (not failures, "; ".join(failures))
+
+
+def test_choice_row_secondary_elided_middle(kogane):
+    """FIX B (PICKER NEVER RENDERED, round 2): a ClarifyChoice row's
+    secondary line (install path/channel/artist) must never be able to
+    widen the fixed-size panel. This suite never instantiates a real
+    QApplication/QWidget (see _ClarifyChoiceHarness's own note), so this
+    is a source-level guard: the secondary label must be built via
+    QFontMetrics.elidedText with Qt.ElideMiddle (both ends of a path
+    carry information — middle elide, not right) against a width
+    genuinely derived from PANEL_W (not an arbitrary inline number), and
+    the untruncated text must stay reachable via setToolTip."""
+    with open(kogane.__file__, encoding="utf-8") as f:
+        src = f.read()
+    failures = []
+    start = src.index("class _ChoiceRow")
+    end = src.index("class ClarifyChoice", start)
+    body = src[start:end]
+    if "Qt.ElideMiddle" not in body:
+        failures.append("secondary line must elide with Qt.ElideMiddle, not right/none")
+    if "elidedText" not in body:
+        failures.append("secondary line must be elided via QFontMetrics.elidedText")
+    if "setToolTip" not in body:
+        failures.append("elided secondary text must stay reachable via a tooltip")
+    if "_CHOICE_SECONDARY_MAX_W" not in body:
+        failures.append("elide width must be a real derived budget, not an inline magic number")
+    const_lines = [l for l in src.splitlines()
+                   if l.strip().startswith("_CHOICE_SECONDARY_MAX_W =")]
+    if not const_lines or "PANEL_W" not in const_lines[0]:
+        failures.append("_CHOICE_SECONDARY_MAX_W must be derived from PANEL_W, "
+                         "not a bare magic number that can drift out of sync "
+                         f"with the panel's real size: {const_lines!r}")
+    return (not failures, "; ".join(failures))
+
+
 def test_clarify_choice_ticket(kogane):
     checks = [
         ("open_app returns ToolAmbiguous on a genuine inventory tie",
          test_open_app_returns_tool_ambiguous(kogane)),
         ("resolved-alias cache written only by a real pick, never a guess",
          test_open_app_ambiguous_cache_only_written_by_real_pick(kogane)),
-        ("round loop arms the picker structurally — model text can't suppress it",
+        ("round loop arms the picker structurally and ends the turn — model text "
+         "can't suppress or narrate it",
          test_round_loop_structural_ambiguous_cannot_be_suppressed(kogane)),
-        ("compound turn: the other segment still runs, ambiguous call never retried",
-         test_round_loop_compound_ambiguous_still_addresses_other_segment(kogane)),
+        ("compound turn: ambiguous call ends the turn immediately, other segment "
+         "deferred (never dropped), ambiguous call never retried",
+         test_round_loop_compound_ambiguous_ends_turn_immediately(kogane)),
         ("FIX A allowlist: every _run_tool(/tool_open_app( call site guarded",
          test_ambiguous_consumer_allowlist(kogane)),
         ("FIX A regression: _run_tool never crashes on a genuine ambiguous result "
@@ -10023,6 +10084,12 @@ def test_clarify_choice_ticket(kogane):
          test_clarify_choice_selected_generalizes_beyond_open_app(kogane)),
         ("FIX D: ClarifyChoice 'type it' hands off to the deterministic resume",
          test_clarify_choice_type_it_handoff(kogane)),
+        ("FIX A (round 2): _on_reply renders no narration bubble for the "
+         "ambiguous sentinel, only the picker",
+         test_on_reply_ambiguous_sentinel_no_narration(kogane)),
+        ("FIX B (round 2): secondary line elides middle against a "
+         "panel-derived width, full text via tooltip",
+         test_choice_row_secondary_elided_middle(kogane)),
     ]
     failures = [f"{name}: {detail}" for name, (ok, detail) in checks if not ok]
     return (not failures, "; ".join(failures))
