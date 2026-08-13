@@ -5,6 +5,23 @@
 Surfaced by actually using Kogane, not by re-reading old tickets. Newest
 first.
 
+-2. SPOTIFY AUTO-RESUME IS INDISTINGUISHABLE FROM KOGANE'S OWN PLAYBACK
+    (found while reconciling v10.10's own PRE-CHECK against a live
+    report: the player heard a Burna Boy track play right after being
+    told nothing started). When _spotify_ensure_active_device times out
+    (no device registers within the 10s launch+poll budget), Kogane
+    correctly reports that IT played nothing — _finish_play_item returns
+    the honest no-device message before ever constructing a play call.
+    But Spotify's own desktop client can resume the last track on
+    launch independently of anything Kogane did, so the player hears
+    music starting right after reading a failure, with no way to tell
+    which of the two actually caused it. Consider wording that names the
+    possibility ("Spotify opened but had no active device, so I didn't
+    start anything — it may resume playback on its own"), and consider
+    whether the post-launch verifier should report what IS playing (via
+    GET /me/player) when it confirms it wasn't triggered by us — turning
+    an ambiguous silence into an honest "that's not something I started"
+    instead of leaving the player to guess.
 -1. _clause_expected_tools SAME-VERB COARSENESS (found while reviewing
     v10.06.1's satisfaction rescue): two clauses sharing a verb ("open X
     and open Y") are conflated before the satisfaction rescue is even
