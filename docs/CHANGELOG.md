@@ -4,7 +4,7 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
-- **v10.08** · `(pending)` · CLARIFYCHOICE PICKER, ROUND 2 — THREE LIVE-USE
+- **v10.08** · `1fa0d40` · CLARIFYCHOICE PICKER, ROUND 2 — THREE LIVE-USE
   GAPS (v10.07 got the picker rendering and the selection round-trip
   working — log confirmed "clarify choice: open_app.name = 'Roblox
   Studio'" with a correct name_answer re-run — but three problems
