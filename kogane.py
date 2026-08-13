@@ -131,7 +131,7 @@ from kogane_animation import (
 )
 
 # ── CONFIG ────────────────────────────────────────────────────────────
-BUILD_TAG    = "v10.08 2026-08-13"
+BUILD_TAG    = "v10.09 2026-08-13"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 HOTKEY       = "ctrl+space"
 HOTKEY_SNIP  = "ctrl+shift+s"
@@ -1814,6 +1814,20 @@ def _app_exe_hints_snapshot() -> dict:
     with _app_exe_hints_lock:
         return dict(_app_exe_hints)
 
+# SETTINGS-LIKE ENTRY LEDGER (OFFICE RESOLUTION QUALITY ticket, FIX B):
+# lowercased _app_index keys classified as a settings/preferences/
+# control-panel sub-item rather than a real application — see
+# _is_settings_like_name/_is_settings_like_target. Never removed from
+# _app_index itself (an exact-name request for one still works); only
+# excluded from the FUZZY steps of _resolve_app_index so they can never
+# manufacture confidence or win a substring tie against a real app.
+_app_index_settings_like: set = set()
+_app_index_settings_like_lock = threading.Lock()
+
+def _app_index_settings_like_snapshot() -> set:
+    with _app_index_settings_like_lock:
+        return set(_app_index_settings_like)
+
 # FABRICATION GUARD LEDGER (FORTNITE PROCESS-VERIFICATION ticket): a
 # genuinely CONFIRMED open_app launch (LaunchVerifier.verified fired
 # True) is recorded here so a LATER turn — with no open_app tool call
@@ -1860,22 +1874,70 @@ def _reply_claims_a_still_running_app(reply: str) -> bool:
             return True
     return False
 
-def _scan_start_menu_lnks(index: dict) -> None:
+def _resolve_lnk_target(shell_com, lnk_path: str) -> str | None:
+    """Real on-disk TargetPath a .lnk points to, via WScript.Shell —
+    used only for settings-entry classification (OFFICE RESOLUTION
+    QUALITY ticket, FIX B). The .lnk path itself is still what
+    os.startfile opens; this never changes what gets launched."""
+    try:
+        target = shell_com.CreateShortcut(lnk_path).TargetPath
+        return target or None
+    except Exception:
+        return None
+
+_SETTINGS_LIKE_TARGET_EXTS = {".cpl", ".msc"}
+# Host processes a settings/admin applet is opened THROUGH rather than
+# as its own process — a shell-execute, not a real application launch.
+_SETTINGS_LIKE_HOST_BASENAMES = {"control.exe", "rundll32.exe", "mmc.exe"}
+
+def _is_settings_like_target(target_path: str | None) -> bool:
+    if not target_path:
+        return False
+    ext = os.path.splitext(target_path)[1].lower()
+    if ext in _SETTINGS_LIKE_TARGET_EXTS:
+        return True
+    return os.path.basename(target_path).lower() in _SETTINGS_LIKE_HOST_BASENAMES
+
+def _scan_start_menu_lnks(index: dict, settings_like: set | None = None) -> None:
+    """settings_like, when passed, collects the lowercased name of any
+    shortcut whose REAL resolved target is a control-panel applet
+    (.cpl/.msc) or opened via a shell-execute host (control.exe/
+    rundll32.exe/mmc.exe) — see _is_settings_like_target. Best-effort:
+    a missing pywin32 or a COM failure on one shortcut just skips
+    classification for that entry, never the index entry itself."""
     roots = [
         os.path.join(os.environ.get("APPDATA", ""),
                       "Microsoft", "Windows", "Start Menu", "Programs"),
         os.path.join(os.environ.get("PROGRAMDATA", ""),
                       "Microsoft", "Windows", "Start Menu", "Programs"),
     ]
-    for root in roots:
-        if not root or not os.path.isdir(root):
-            continue
-        for dirpath, _dirnames, filenames in os.walk(root):
-            for fn in filenames:
-                if fn.lower().endswith(".lnk"):
-                    name = os.path.splitext(fn)[0].strip()
-                    if name:
-                        index[name.lower()] = os.path.join(dirpath, fn)
+    shell_com = None
+    com_initialized = False
+    if settings_like is not None and pythoncom is not None and Dispatch is not None:
+        try:
+            pythoncom.CoInitialize()
+            com_initialized = True
+            shell_com = Dispatch("WScript.Shell")
+        except Exception as exc:
+            print(f"[Kogane] app index: shortcut-target COM init failed: "
+                  f"{_fmt_err(exc)}", flush=True)
+    try:
+        for root in roots:
+            if not root or not os.path.isdir(root):
+                continue
+            for dirpath, _dirnames, filenames in os.walk(root):
+                for fn in filenames:
+                    if fn.lower().endswith(".lnk"):
+                        name = os.path.splitext(fn)[0].strip()
+                        if name:
+                            full = os.path.join(dirpath, fn)
+                            index[name.lower()] = full
+                            if shell_com is not None and _is_settings_like_target(
+                                    _resolve_lnk_target(shell_com, full)):
+                                settings_like.add(name.lower())
+    finally:
+        if com_initialized:
+            pythoncom.CoUninitialize()
 
 # APP INDEX GAPS: Desktop shortcuts (e.g. a game launcher's own .lnk
 # dropped there by its installer) were never indexed at all — a shortcut
@@ -2060,15 +2122,39 @@ def _scan_steam_apps(index: dict, exe_hints: dict, steam_root: str | None = None
                     "exe_basename": None,
                 }
 
+# SETTINGS-LIKE NAME CLASSIFICATION (OFFICE RESOLUTION QUALITY ticket,
+# FIX B): a display name naming a preferences/settings/repair/uninstall
+# sub-item, not a real application — "Office Language Preferences",
+# "Uninstall WPS Office", "WPS Office Configuration Tools" all match;
+# "WPS Office" and "Telemetry Log for Office" don't. Applied to the
+# MERGED index below (not per-source) so it also catches entries that
+# only ever come from the UWP/AppsFolder scan (Office Language
+# Preferences resolves that way on this machine, not via a Start Menu
+# .lnk) alongside the .cpl/.msc target check _scan_start_menu_lnks does
+# for filesystem-backed shortcuts. Whole-word so "language" doesn't
+# false-positive inside an unrelated compound name.
+_SETTINGS_LIKE_NAME_RE = re.compile(
+    r"\b(preferences?|options?|settings?|languages?|repair|uninstall|configuration)\b",
+    re.IGNORECASE)
+
+def _is_settings_like_name(name: str) -> bool:
+    return bool(_SETTINGS_LIKE_NAME_RE.search(name))
+
 def _build_app_index() -> tuple:
     # Each source scans into its OWN dict so per-source counts are just
     # len() — no separate bookkeeping needed — then merges in a fixed
     # precedence (start menu -> desktop -> store -> epic -> steam) so a
     # name collision across sources has a deterministic winner instead
     # of dict-merge order depending on which scan happened to run first.
-    # Returns (index, exe_hints) — exe_hints only has entries for
-    # sources that can supply real InstallLocation/exe data (Epic,
-    # Steam — see _matching_pids), used for live process verification.
+    # Returns (index, exe_hints, settings_like) — exe_hints only has
+    # entries for sources that can supply real InstallLocation/exe data
+    # (Epic, Steam — see _matching_pids), used for live process
+    # verification. settings_like is populated by name (see
+    # _is_settings_like_name, applied to the merged index) and by real
+    # shortcut target (Start Menu .lnk scan only, see
+    # _is_settings_like_target) — see _resolve_app_index's own FIX A
+    # for how it's used to break fuzzy ties without ever manufacturing
+    # confidence in a control-panel applet or preferences sub-item.
     start_menu_idx: dict[str, str] = {}
     desktop_idx: dict[str, str] = {}
     store_idx: dict[str, str] = {}
@@ -2076,8 +2162,9 @@ def _build_app_index() -> tuple:
     steam_idx: dict[str, str] = {}
     epic_exe_hints: dict[str, dict] = {}
     steam_exe_hints: dict[str, dict] = {}
+    settings_like: set = set()
     try:
-        _scan_start_menu_lnks(start_menu_idx)
+        _scan_start_menu_lnks(start_menu_idx, settings_like)
     except Exception as exc:
         print(f"[Kogane] app index: Start Menu scan failed: {_fmt_err(exc)}", flush=True)
     try:
@@ -2108,21 +2195,30 @@ def _build_app_index() -> tuple:
     exe_hints: dict[str, dict] = {}
     exe_hints.update(epic_exe_hints)
     exe_hints.update(steam_exe_hints)
-    return index, exe_hints
+    for k in index:
+        if _is_settings_like_name(k):
+            settings_like.add(k)
+    if settings_like:
+        print(f"[Kogane] app index: {len(settings_like)} settings-like "
+              f"entr{'y' if len(settings_like) == 1 else 'ies'} excluded from fuzzy "
+              f"open_app matching", flush=True)
+    return index, exe_hints, settings_like
 
 def _build_app_index_bg() -> None:
     """Runs on a daemon thread, started AFTER the window/tray icon is up
     (see main()) so index building never delays app launch."""
-    global _app_index, _app_exe_hints
+    global _app_index, _app_exe_hints, _app_index_settings_like
     try:
-        idx, exe_hints = _build_app_index()
+        idx, exe_hints, settings_like = _build_app_index()
     except Exception as exc:
         print(f"[Kogane] app index build failed: {_fmt_err(exc)}", flush=True)
-        idx, exe_hints = {}, {}
+        idx, exe_hints, settings_like = {}, {}, set()
     with _app_index_lock:
         _app_index = idx
     with _app_exe_hints_lock:
         _app_exe_hints = exe_hints
+    with _app_index_settings_like_lock:
+        _app_index_settings_like = settings_like
     print(f"[Kogane] app index built: {len(idx)} entries", flush=True)
 
 def start_app_index_build() -> None:
@@ -2136,12 +2232,14 @@ def _match_refresh_apps_fastpath(text: str) -> bool:
     return bool(_REFRESH_APPS_FASTPATH_RE.match(text.strip()))
 
 def tool_refresh_app_index() -> str:
-    global _app_index, _app_exe_hints
-    idx, exe_hints = _build_app_index()
+    global _app_index, _app_exe_hints, _app_index_settings_like
+    idx, exe_hints, settings_like = _build_app_index()
     with _app_index_lock:
         _app_index = idx
     with _app_exe_hints_lock:
         _app_exe_hints = exe_hints
+    with _app_index_settings_like_lock:
+        _app_index_settings_like = settings_like
     print(f"[Kogane] app index refreshed: {len(idx)} entries", flush=True)
     return f"{_OK_PREFIX}App index refreshed — {len(idx)} apps found."
 
@@ -2171,16 +2269,39 @@ def _app_token_overlap_score(query: str, entry_key: str) -> float:
     shorter, longer = (tq, tk) if len(tq) <= len(tk) else (tk, tq)
     return len(shorter & longer) / len(shorter)
 
+def _prefer_non_settings(cands: list, settings_like: set) -> list:
+    """OFFICE RESOLUTION QUALITY ticket, FIX A: settings/preferences/
+    control-panel entries (see _is_settings_like_name/_target) never
+    count toward — or manufacture — confidence among FUZZY candidates.
+    This is what replaces the old 'unique startswith match wins' rule:
+    a startswith hit is not actually a confident winner just because it
+    starts with the query, and 'office language preferences' starting
+    with 'office' is exactly that false signal. Fails safe (rule 12):
+    if EVERY fuzzy candidate happens to be settings-like, nothing is
+    dropped — the raw set is still returned, since asking about a
+    settings item BY NAME is a real case, just never one this filter
+    should manufacture a preference for over an actual application."""
+    real = [k for k in cands if k not in settings_like]
+    return real if real else cands
+
 def _resolve_app_index(name: str):
     """Resolution step 2/3 of open_app, NORMALIZED (see
     _normalize_app_key) and tried in a fixed order — deterministic, no
     model involvement, so the SAME query always resolves the SAME way:
-      1. exact normalized-key match
+      1. exact normalized-key match (settings-like entries included —
+         an exact name match is a deliberate request, never a
+         manufactured tie, so it's never filtered)
       2. query key contained in an entry's key ("fc26" in "easportsfc26")
       3. an entry's key contained in the query key (a longer phrase
          naming a shorter installed app)
       4. token-overlap score (last resort; only a confident, UNIQUE
          top scorer wins — a tie or a weak best score is an honest miss)
+    Steps 2-4 run _prefer_non_settings on their raw candidate set FIRST
+    (FIX A/B) — a control-panel applet or preferences sub-item can
+    still show up in an AMBIGUOUS candidate list (if it's genuinely all
+    that's left) but can never be picked as the single confident winner
+    over a real application, and can never be the sole reason a tie
+    looks resolved.
     Returns:
       (target, display_label) on a single unambiguous hit
       ("AMBIGUOUS", [display labels]) on multiple hits
@@ -2193,6 +2314,7 @@ def _resolve_app_index(name: str):
     if not query_key:
         return None, None
     norm = {k: _normalize_app_key(k) for k in idx}
+    settings_like = _app_index_settings_like_snapshot()
 
     exact = [k for k in idx if norm[k] == query_key]
     if len(exact) == 1:
@@ -2201,15 +2323,16 @@ def _resolve_app_index(name: str):
         return "AMBIGUOUS", sorted(exact)
 
     contains = [k for k in idx if query_key in norm[k]]
+    if contains:
+        contains = _prefer_non_settings(contains, settings_like)
     if len(contains) == 1:
         return idx[contains[0]], contains[0]
     if len(contains) > 1:
-        starts = [k for k in contains if norm[k].startswith(query_key)]
-        if len(starts) == 1:
-            return idx[starts[0]], starts[0]
         return "AMBIGUOUS", sorted(contains)
 
     contained_by = [k for k in idx if norm[k] and norm[k] in query_key]
+    if contained_by:
+        contained_by = _prefer_non_settings(contained_by, settings_like)
     if len(contained_by) == 1:
         return idx[contained_by[0]], contained_by[0]
     if len(contained_by) > 1:
@@ -2224,6 +2347,9 @@ def _resolve_app_index(name: str):
         ((k, _app_token_overlap_score(name, k)) for k in idx),
         key=lambda t: t[1], reverse=True)
     scored = [(k, s) for k, s in scored if s >= _APP_TOKEN_OVERLAP_MIN]
+    if scored:
+        real_scored = [(k, s) for k, s in scored if k not in settings_like]
+        scored = real_scored if real_scored else scored
     if scored and (len(scored) == 1 or scored[0][1] > scored[1][1]):
         return idx[scored[0][0]], scored[0][0]
     if len(scored) > 1 and scored[0][1] == scored[1][1]:
@@ -2447,9 +2573,10 @@ def _launch_app_target(target: str, display_name: str) -> str | None:
 
 def tool_open_app(name: str, original_query: str = "") -> "str | ToolAmbiguous":
     """Resolution order: 1) existing alias map (exact) 2) app index
-    (exact, then substring/startswith — a genuine tie with no confident
-    single winner, per _resolve_app_index's own tie-breaking, returns
-    ToolAmbiguous: a ClarifyChoice picker, never a silent guess) 3)
+    (exact, then substring, real-app-preferred over settings-like — a
+    genuine tie with no confident single winner, per _resolve_app_index's
+    own tie-breaking, returns ToolAmbiguous: a ClarifyChoice picker,
+    never a silent guess) 3)
     SEMANTIC SECOND PASS on a total miss — bridges a query with no
     string overlap at all to its real target ("fifa" -> "EA SPORTS FC
     26", a rebrand string matching can never find), gated on the

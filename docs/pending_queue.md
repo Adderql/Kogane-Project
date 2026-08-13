@@ -24,20 +24,6 @@ first.
    (no candidate list to offer) but now checks _clarify_budget_exhausted
    too, degrading to opening the site's homepage instead of asking a
    third time.
-0b. OFFICE RESOLUTION QUALITY (found in v10.07's PRE-CHECK, NOT fixed —
-    out of that ticket's ClarifyChoice-delivery scope): "open office" on
-    a machine with WPS Office (no real Microsoft Office) resolves
-    CONFIDENTLY, never hitting AMBIGUOUS at all, to "Office language
-    preferences" — a control-panel applet, not a real Office app.
-    _resolve_app_index's tie-break (5 apps contain "office"; only "office
-    language preferences" normalizes to a key literally starting with
-    "office") prefers that startswith match over every other substring
-    hit, including the real WPS Office install. A verified-but-wrong
-    launch (LaunchVerifier tag intact — see FIX C), not an unverified
-    claim. Needs its own look at whether "starts with the query" is too
-    strong a tie-break signal when the winner is an obscure sub-item
-    ("X language preferences"/"uninstall X"/"X configuration tools") and
-    a more central match exists.
 1. ClarifyChoice: wire the remaining ambiguous-result tools. The widget
    + structural trigger (ToolAmbiguous type, round-loop isinstance()
    check, ClarifyChoice picker, resolved-alias cache written only by a

@@ -4444,6 +4444,95 @@ def test_app_index_match_order_table(kogane):
     return (not failures, "; ".join(failures))
 
 
+def test_app_index_settings_like_tie_break(kogane):
+    """OFFICE RESOLUTION QUALITY ticket, FIX A/B: reproduces the exact
+    live bug — 'open office' on a machine with WPS Office (no real MS
+    Office) confidently resolved to 'Office Language Preferences' (a
+    settings/AppsFolder sub-item whose normalized key happens to start
+    with 'office', while the real WPS Office install doesn't) because
+    the old tie-break treated a unique startswith hit as a confident
+    winner. That branch is gone; settings-like entries (see
+    _is_settings_like_name/_is_settings_like_target) are excluded from
+    the FUZZY candidate pool before any winner is picked, so 'office'
+    must now come back AMBIGUOUS over the real apps only — never a
+    single confident (and wrong) launch target."""
+    failures = []
+    orig_index = dict(kogane._app_index)
+    orig_settings_like = set(kogane._app_index_settings_like)
+    try:
+        kogane._app_index = {
+            "office language preferences": "shell:AppsFolder\\Microsoft.Office.SETLANG.EXE.15",
+            "telemetry log for office": "shell:AppsFolder\\Microsoft.Office.msoev.exe.15",
+            "uninstall wps office": r"C:\Kingsoft\WPS Office\utility\uninst.exe",
+            "wps office": "shell:AppsFolder\\Kingsoft.Office.KPrometheus",
+            "wps office configuration tools": r"C:\Kingsoft\WPS Office\office6\ksomisc.exe",
+        }
+        kogane._app_index_settings_like = {
+            k for k in kogane._app_index if kogane._is_settings_like_name(k)
+        }
+        expected_settings = {"office language preferences", "uninstall wps office",
+                              "wps office configuration tools"}
+        if kogane._app_index_settings_like != expected_settings:
+            failures.append(f"name classifier: expected {expected_settings}, "
+                             f"got {kogane._app_index_settings_like}")
+
+        target, hits = kogane._resolve_app_index("office")
+        if target != "AMBIGUOUS":
+            failures.append(f"expected AMBIGUOUS for 'office', got {(target, hits)!r} — "
+                             f"a settings/AppsFolder sub-item must never win a fuzzy tie")
+        elif "office language preferences" in hits:
+            failures.append(f"settings-like entry must not be offered as a candidate, "
+                             f"got {hits}")
+        elif set(hits) != {"telemetry log for office", "wps office"}:
+            failures.append(f"expected exactly the two real Office candidates, got {hits}")
+
+        # A genuinely unique real app must still resolve directly, no
+        # picker — the settings filter must never manufacture ambiguity
+        # out of a clean single hit.
+        kogane._app_index["obsidian"] = r"C:\Obsidian\Obsidian.exe"
+        target2, label2 = kogane._resolve_app_index("obsidian")
+        if target2 != r"C:\Obsidian\Obsidian.exe" or label2 != "obsidian":
+            failures.append(f"unique real app must still resolve directly, "
+                             f"got {(target2, label2)!r}")
+
+        # An EXACT request for a settings item by its own full name is a
+        # deliberate ask, not a manufactured tie — still honored.
+        target3, label3 = kogane._resolve_app_index("office language preferences")
+        if target3 != "shell:AppsFolder\\Microsoft.Office.SETLANG.EXE.15":
+            failures.append(f"exact settings-like name must still resolve, "
+                             f"got {(target3, label3)!r}")
+
+        # Name classifier word list, spot-checked individually.
+        name_cases = [
+            ("Office Language Preferences", True), ("Display Settings", True),
+            ("Sound Options", True), ("Network Repair Tool", True),
+            ("Uninstall Zoom", True), ("System Configuration", True),
+            ("WPS Office", False), ("Discord", False), ("Notepad", False),
+        ]
+        for nm, expected in name_cases:
+            got = kogane._is_settings_like_name(nm)
+            if got != expected:
+                failures.append(f"_is_settings_like_name({nm!r}): expected {expected}, got {got}")
+
+        # Target-type classifier: .cpl/.msc and shell-execute host exes.
+        target_cases = [
+            (r"C:\WINDOWS\system32\services.msc", True),
+            (r"C:\WINDOWS\system32\Sound.cpl", True),
+            (r"C:\WINDOWS\system32\control.exe", True),
+            (r"C:\WINDOWS\system32\rundll32.exe", True),
+            (r"C:\Program Files\Discord\Discord.exe", False),
+            (None, False),
+        ]
+        for tp, expected in target_cases:
+            got = kogane._is_settings_like_target(tp)
+            if got != expected:
+                failures.append(f"_is_settings_like_target({tp!r}): expected {expected}, got {got}")
+    finally:
+        kogane._app_index = orig_index
+        kogane._app_index_settings_like = orig_settings_like
+    return (not failures, "; ".join(failures))
+
+
 def test_app_close_match_cutoff(kogane):
     """CLOSEST-MATCH SUGGESTIONS: cutoff=0.6 on NORMALIZED keys — the
     reported bug offered nonsense ('EA App Updater', 'Steam Support
@@ -4532,7 +4621,8 @@ def test_app_index_source_counts_logged(kogane):
     orig_epic = kogane._scan_epic_manifests
     orig_steam = kogane._scan_steam_apps
     try:
-        kogane._scan_start_menu_lnks = lambda index: index.update({"discord": "d.lnk"})
+        kogane._scan_start_menu_lnks = lambda index, settings_like=None: index.update(
+            {"discord": "d.lnk"})
         kogane._scan_desktop_lnks = lambda index: index.update(
             {"ea sports fc 26": "fc26.lnk", "valorant": "valorant.lnk"})
         kogane._scan_uwp_apps = lambda index: index.update(
@@ -4543,7 +4633,7 @@ def test_app_index_source_counts_logged(kogane):
             {"apex legends": "steam://rungameid/1172470"})
         buf = _io.StringIO()
         with contextlib.redirect_stdout(buf):
-            idx, _exe_hints = kogane._build_app_index()
+            idx, _exe_hints, _settings_like = kogane._build_app_index()
         out = buf.getvalue()
         if ("1 start-menu" not in out or "2 desktop" not in out or "1 store" not in out
                 or "1 epic" not in out or "1 steam" not in out):
@@ -4800,6 +4890,8 @@ def test_app_discovery_index(kogane):
         ("refresh-apps fast-path matcher", test_refresh_apps_fastpath_matcher(kogane)),
         ("normalize key (case/space/punctuation)", test_app_normalize_key(kogane)),
         ("match-order table incl. fc26 determinism", test_app_index_match_order_table(kogane)),
+        ("settings-like entries never win a fuzzy tie (office bug repro)",
+         test_app_index_settings_like_tie_break(kogane)),
         ("close-match cutoff (no nonsense suggestions)", test_app_close_match_cutoff(kogane)),
         ("Desktop scan (non-recursive)", test_app_desktop_scan(kogane)),
         ("per-source counts logged at build time", test_app_index_source_counts_logged(kogane)),

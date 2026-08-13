@@ -4,6 +4,75 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
+- **v10.09** · `(pending)` · OFFICE RESOLUTION QUALITY — SETTINGS ENTRIES
+  NEVER WIN A FUZZY TIE (v10.07's PRE-CHECK first flagged this, logged as
+  pending_queue item 0b and deliberately left unfixed at the time; live
+  evidence this session: "open office" launched "Microsoft Office
+  Language Preferences" and reported "Opened office." as a confirmed
+  success — LaunchVerifier genuinely passed, a window really did open,
+  so the bug is entirely in RESOLUTION, not verification).
+  PRE-CHECK: (1) `_resolve_app_index("office")` on this machine's real
+  314-entry index finds 5 substring candidates (`office language
+  preferences`, `telemetry log for office`, `uninstall wps office`,
+  `wps office`, `wps office configuration tools`); the old tie-break's
+  `starts = [k for k in contains if norm[k].startswith(query_key)]`
+  sub-rule found exactly one — `office language preferences` — and
+  returned it as a confident single winner purely because its
+  normalized key happens to start with "office", never comparing it
+  against the other 4 on any other basis. (2) The applet is real and
+  legitimate — a genuine Start Menu shortcut Office itself installs —
+  but it's sourced from the UWP/AppsFolder scan (`shell:AppsFolder\
+  Microsoft.Office.SETLANG.EXE.15`), not a `.lnk`; the SAME startswith
+  flaw also affects Start Menu-sourced admin applets — live-confirmed 7
+  `.msc`-target shortcuts (Component Services, Computer Management,
+  Event Viewer, Performance Monitor, Services, Task Scheduler, Windows
+  Defender Firewall) and 2 shell-execute-host shortcuts (Administrative
+  Tools via `control.exe`, a Lenovo User Guide via `rundll32.exe`) sit
+  in the same inventory with no source-side filtering at all. (3)
+  "Opened office." legitimately passed LaunchVerifier (`window did
+  open`) — confirmed honest per rule 7, the defect is purely which
+  target got resolved, matching rule 14 (verify the RESULT against the
+  REQUEST, not just that something launched).
+  FIX A — the `starts`-is-a-unique-winner branch is deleted outright,
+  replaced by `_prefer_non_settings`: every fuzzy step (contains,
+  contained-by, token-overlap) filters its raw candidate set against a
+  new settings-like classification FIRST, and only falls back to the
+  unfiltered set if that leaves nothing (rule 12 — a misclassification
+  costs an extra ClarifyChoice round, never a dropped candidate). Exact
+  match is intentionally NOT filtered — typing a settings item's real
+  name in full is a deliberate ask, not a manufactured tie. "office" now
+  returns `AMBIGUOUS(['telemetry log for office', 'wps office'])` — the
+  Language Preferences applet is gone from the candidate list entirely.
+  FIX B — settings-like classification (chose EXCLUDE from fuzzy
+  matching, not demote-and-still-show) combines two structural signals,
+  neither a "does this look plausible" guess: (1) `_is_settings_like_
+  name` — a whole-word regex over `preferences?|options?|settings?|
+  languages?|repair|uninstall|configuration`, applied to the MERGED
+  index so it also catches UWP/AppsFolder-sourced entries like Office's
+  own applet that never touch a `.lnk` at all; (2) `_is_settings_like_
+  target` — `_scan_start_menu_lnks` now resolves each shortcut's REAL
+  on-disk `TargetPath` via `WScript.Shell` (186 shortcuts, 0.22s) and
+  flags a `.cpl`/`.msc` extension or a `control.exe`/`rundll32.exe`/
+  `mmc.exe` host basename — a shell-execute, not the app's own process.
+  32 entries excluded on this machine, logged at build time.
+  FIX C: n/a — rule 14 already covers it; no separate change needed
+  beyond FIX A/B.
+  VERIFY live (real 314-entry index, `os.startfile` intercepted so
+  nothing actually launched during verification): `tool_open_app
+  ("office")` → `ToolAmbiguous`, candidates = Telemetry Log For Office +
+  Wps Office, zero settings/control-panel entries, nothing opened.
+  `tool_open_app("notepad")` (genuinely unique) → still launches
+  directly, no picker. `_resolve_app_index("office language
+  preferences")` (exact name) → still resolves directly. New
+  `test_app_index_settings_like_tie_break` reproduces the exact bug
+  fixture (5 candidates, same shape as the live index), asserts
+  AMBIGUOUS-not-a-launch, asserts the settings entry never appears in
+  the candidate list, asserts a unique real app is untouched, asserts
+  an exact settings-name request still works, and spot-checks both
+  classifiers directly. `_build_app_index`/`_scan_start_menu_lnks`
+  signature changes (3-tuple return, optional `settings_like` out-set)
+  required updating `test_app_index_source_counts_logged`'s mocks to
+  match. py run_tests.py PASS (73/73 sections). Commit.
 - **v10.08** · `1fa0d40` · CLARIFYCHOICE PICKER, ROUND 2 — THREE LIVE-USE
   GAPS (v10.07 got the picker rendering and the selection round-trip
   working — log confirmed "clarify choice: open_app.name = 'Roblox
