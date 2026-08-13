@@ -4,7 +4,7 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
-- **v10.09** · `(pending)` · OFFICE RESOLUTION QUALITY — SETTINGS ENTRIES
+- **v10.09** · `9da46e5` · OFFICE RESOLUTION QUALITY — SETTINGS ENTRIES
   NEVER WIN A FUZZY TIE (v10.07's PRE-CHECK first flagged this, logged as
   pending_queue item 0b and deliberately left unfixed at the time; live
   evidence this session: "open office" launched "Microsoft Office
