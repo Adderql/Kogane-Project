@@ -4,7 +4,7 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
-- **v10.10** · `(pending)` · COMPOUND HONESTY — BOTH HALVES REPORTED AS
+- **v10.10** · `935b423` · COMPOUND HONESTY — BOTH HALVES REPORTED AS
   FAILURES WHEN BOTH SUCCEEDED (repro: "play a burna boy song on my
   spotify and then also open up a kendrick lamar music video on
   youtube" — the song and the video both genuinely played; the reply
