@@ -131,7 +131,7 @@ from kogane_animation import (
 )
 
 # ── CONFIG ────────────────────────────────────────────────────────────
-BUILD_TAG    = "v10.09 2026-08-13"
+BUILD_TAG    = "v10.10 2026-08-13"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 HOTKEY       = "ctrl+space"
 HOTKEY_SNIP  = "ctrl+shift+s"
@@ -1539,9 +1539,20 @@ _AMBIGUOUS_SENTINEL = "__KOGANE_AMBIGUOUS__"
 # action_success), and _strip_ok removes it before anything is
 # displayed or fed back to the model.
 _OK_PREFIX = "OK: "
+# TYPED OUTCOMES ticket (COMPOUND HONESTY, FIX A): a real third state,
+# never folded into either success or failure — the tool genuinely ran
+# and its own check (e.g. a verifier poll) could not confirm the result
+# within its budget. See _action_outcome/ACTION_TOOLS for how the
+# reporting layer reads this instead of ever re-deriving it from words
+# in the result text.
+_UNVERIFIED_PREFIX = "UNVERIFIED: "
 
 def _strip_ok(result: str) -> str:
-    return result[len(_OK_PREFIX):] if result.startswith(_OK_PREFIX) else result
+    if result.startswith(_OK_PREFIX):
+        return result[len(_OK_PREFIX):]
+    if result.startswith(_UNVERIFIED_PREFIX):
+        return result[len(_UNVERIFIED_PREFIX):]
+    return result
 
 # ── LAUNCH VERIFICATION (second-layer proof an "opened" action opened) ──
 # open_app/open_url/compose_email/.ics/[FILE:] cards only ever reported
@@ -3492,15 +3503,33 @@ def _finish_play_item(item: dict, kind: str, token: str, status_cb=None) -> str:
     _tlog("play call end")
 
     if status in (200, 202, 204):
-        _tlog("play_music return (success)")
         if kind == "track":
-            return f"{_OK_PREFIX}Now playing '{item['name']}' by {item['artist']}."
-        if kind == "album":
-            return (f"{_OK_PREFIX}Now playing the album '{item['name']}' "
-                    f"({item['year']}) by {item['artist']}.")
-        if kind == "artist":
-            return f"{_OK_PREFIX}Now playing {item['name']}."
-        return f"{_OK_PREFIX}Now playing the playlist '{item['name']}'."
+            playing_label = f"'{item['name']}' by {item['artist']}"
+        elif kind == "album":
+            playing_label = f"the album '{item['name']}' ({item['year']}) by {item['artist']}"
+        elif kind == "artist":
+            playing_label = item["name"]
+        else:
+            playing_label = f"the playlist '{item['name']}'"
+        # FIX B: accept any 2xx from the play call itself (already true
+        # above — 200/202/204, never hard-coded to 204 alone), but the
+        # REPLY only claims playing once a poll actually confirms it —
+        # UNVERIFIED gets its own honest wording, never "Now playing".
+        expected_uri = (f"spotify:track:{item['id']}" if kind == "track"
+                         else f"spotify:{kind}:{item['id']}")
+        confirmed = _spotify_verify_now_playing(token, expected_uri,
+                                                  match_context=(kind != "track"))
+        _tlog(f"play_music verify done (confirmed={confirmed})")
+        if confirmed:
+            print(f"[Kogane] play_music verifier: CONFIRMED via /me/player poll "
+                  f"({expected_uri})", flush=True)
+            _tlog("play_music return (success)")
+            return f"{_OK_PREFIX}Now playing {playing_label}."
+        print(f"[Kogane] play_music verifier: UNVERIFIED — no /me/player "
+              f"confirmation within {_SPOTIFY_VERIFY_RETRIES * _SPOTIFY_VERIFY_DELAY_S:.1f}s "
+              f"({expected_uri})", flush=True)
+        return (f"{_UNVERIFIED_PREFIX}Sent {playing_label} to Spotify, but couldn't "
+                f"confirm playback actually started — check the app.")
 
     reason = str((resp or {}).get("error", {}).get("message", "")).lower()
     if status == 403 and "premium" in reason:
@@ -3652,11 +3681,30 @@ def tool_play_music(query: str, kind: str = "track", status_cb=None,
             # and still ended up here because it couldn't be resolved
             # must say so honestly rather than reading as if "recent" was
             # what the player actually asked for.
-            if _original_query.strip():
+            # FIX B: same play verifier as the named-track path — a 2xx
+            # from the play call is only Spotify accepting the command.
+            expected_uri = f"spotify:artist:{artist['id']}"
+            confirmed = _spotify_verify_now_playing(token, expected_uri, match_context=True)
+            if confirmed:
+                print(f"[Kogane] play_music verifier: CONFIRMED via /me/player poll "
+                      f"({expected_uri})", flush=True)
+            else:
+                print(f"[Kogane] play_music verifier: UNVERIFIED — no /me/player "
+                      f"confirmation within "
+                      f"{_SPOTIFY_VERIFY_RETRIES * _SPOTIFY_VERIFY_DELAY_S:.1f}s "
+                      f"({expected_uri})", flush=True)
+            if confirmed and _original_query.strip():
                 return (f"{_OK_PREFIX}Couldn't resolve '{_original_query}' — "
                         f"playing more {artist['name']} from your recent "
                         f"listening instead.")
-            return f"{_OK_PREFIX}Playing more {artist['name']} from your recent listening."
+            if confirmed:
+                return f"{_OK_PREFIX}Playing more {artist['name']} from your recent listening."
+            if _original_query.strip():
+                return (f"{_UNVERIFIED_PREFIX}Couldn't resolve '{_original_query}' — sent "
+                        f"more {artist['name']} from your recent listening to Spotify, "
+                        f"but couldn't confirm playback actually started.")
+            return (f"{_UNVERIFIED_PREFIX}Sent more {artist['name']} from your recent "
+                    f"listening to Spotify, but couldn't confirm playback actually started.")
         if status == 404:
             return _spotify_no_device_reply("artist", artist["id"])
         return (f"Couldn't start playback — opened "
@@ -7781,6 +7829,42 @@ def _spotify_ensure_active_device(token: str, exclude_device_id: str | None = No
     _time.sleep(1.0)
     return device_id
 
+# PLAY VERIFIER (COMPOUND HONESTY ticket, FIX B): PUT /me/player/play
+# returning 2xx only means Spotify ACCEPTED the command — it has been
+# observed returning 204 spuriously right after a play request even
+# when playback hasn't actually started yet, or starts a different item
+# than requested (a stale device transfer still settling). Polling GET
+# /me/player briefly confirms the ACTUAL playing item/context before
+# ever calling the outcome CONFIRMED; each attempt is logged so which
+# verifier confirmed (or didn't) an action is visible in the log, not
+# guessed at from the reply text.
+_SPOTIFY_VERIFY_RETRIES = 3
+_SPOTIFY_VERIFY_DELAY_S = 0.6
+
+def _spotify_verify_now_playing(token: str, expected_uri: str, match_context: bool = False) -> bool:
+    """expected_uri: the specific spotify:track:<id> (kind='track', even
+    one played via an album context+offset — the TRACK is what was
+    actually requested) or spotify:{kind}:<id> context (album/artist/
+    playlist plays, match_context=True) that should now be playing.
+    Returns True the moment a poll confirms is_playing AND the matching
+    URI equals expected_uri; False if nothing confirms it within the
+    (brief, per the ticket) retry budget — that's an honest miss, not a
+    failure verdict of its own (the play call's own 2xx already proved
+    Spotify accepted the command; the caller decides CONFIRMED vs
+    UNVERIFIED from this return value)."""
+    for attempt in range(1, _SPOTIFY_VERIFY_RETRIES + 1):
+        _time.sleep(_SPOTIFY_VERIFY_DELAY_S)
+        status, data = _spotify_api("GET", "/me/player", token)
+        if status == 200 and data:
+            actual = ((data.get("context") or {}).get("uri") if match_context
+                      else (data.get("item") or {}).get("uri"))
+            playing = bool(data.get("is_playing"))
+            print(f"[Kogane] spotify play verify attempt {attempt}/{_SPOTIFY_VERIFY_RETRIES}: "
+                  f"is_playing={playing} actual={actual!r} expected={expected_uri!r}", flush=True)
+            if playing and actual == expected_uri:
+                return True
+    return False
+
 def _spotify_player_call(action: str, method: str, path: str, token: str,
                           params: dict = None, json_body: dict = None,
                           device_id: str | None = None) -> tuple:
@@ -9667,6 +9751,27 @@ _rt_awaiting_identify_name: bool = False
 ACTION_TOOLS = {"play_music", "media_control", "set_reminder", "open_app",
                  "open_url", "create_calendar_event", "start_call", "play_video"}
 
+# TYPED OUTCOMES (COMPOUND HONESTY ticket, FIX A): three states, never
+# inferred by matching arbitrary words in a result string. Every
+# ACTION_TOOLS function marks its own return value with the matching
+# marker at the EXACT point — and only the point — its outcome is
+# decided (a checked HTTP status, a verifier poll, a caught exception).
+# _action_outcome is the ONE place that reads the marker; every
+# reporting-layer consumer (honesty summary, clause satisfaction,
+# compound guard, fabrication guards) goes through it or
+# _is_confirmed_action_success, never a bespoke .startswith/word-match
+# of its own.
+_OUTCOME_CONFIRMED = "CONFIRMED"
+_OUTCOME_UNVERIFIED = "UNVERIFIED"
+_OUTCOME_FAILED = "FAILED"
+
+def _action_outcome(result: str) -> str:
+    if result.startswith(_OK_PREFIX):
+        return _OUTCOME_CONFIRMED
+    if result.startswith(_UNVERIFIED_PREFIX):
+        return _OUTCOME_UNVERIFIED
+    return _OUTCOME_FAILED
+
 def _is_confirmed_action_success(result: str) -> bool:
     """Uniform marker check, not a per-tool wording guess: an ACTION_TOOLS
     result only earns the short-circuit (displayed verbatim, no model
@@ -9676,8 +9781,10 @@ def _is_confirmed_action_success(result: str) -> bool:
     caught exception meaning otherwise). A fallback/failure string
     worded honestly, with no marker, always falls through to the normal
     model follow-up so it gets a proper conversational reply instead of
-    being flashed verbatim."""
-    return result.startswith(_OK_PREFIX)
+    being flashed verbatim. An UNVERIFIED result (see _UNVERIFIED_PREFIX)
+    is deliberately NOT a success here either — it's a real third state,
+    read separately via _action_outcome."""
+    return _action_outcome(result) == _OUTCOME_CONFIRMED
 
 # ── COMPOUND REQUEST DETECTION (COMPOUND COMMANDS DROPPED BY SHORT-
 # CIRCUIT) ───────────────────────────────────────────────────────────────
@@ -9801,7 +9908,60 @@ def _clause_expected_tools(clause: str) -> set:
 
 _SATISFACTION_OVERLAP_MIN_LEN = 4
 
-def _clause_satisfied_by_result(clause: str, turn_tool_calls: list) -> bool:
+# TURN_TOOL_CALLS DEDUPE (COMPOUND HONESTY ticket, FIX A — the actual
+# root cause of "both halves reported as failures when both succeeded"):
+# a retried ACTION_TOOLS call (e.g. play_music failing once on a device
+# that hadn't registered yet, then succeeding once it had) used to
+# leave BOTH entries sitting in turn_tool_calls — _progress_honesty_
+# summary and the compound guard below walk every entry unconditionally,
+# so the stale FAILED one still produced its own "I couldn't finish
+# this part" line even though the SAME action later confirmed. Fixed at
+# the single point every real call gets recorded (see
+# _record_turn_tool_call), not by patching each reporting consumer to
+# guess which entries are "the same action" after the fact.
+_ACTION_IDENTITY_ARG = {
+    "play_music": "query", "play_video": "query", "open_app": "name",
+    "open_url": "url", "media_control": "action", "set_reminder": "message",
+    "create_calendar_event": "title", "start_call": "contact",
+}
+
+def _action_identity_key(name: str, args: dict) -> str:
+    """Which REAL-WORLD target a call names, from its OWN arguments —
+    never from the result text (that's exactly the free-text-parsing
+    this ticket removes). Two calls to the SAME tool with the SAME
+    identity are the SAME action attempted twice — a later CONFIRMED
+    result supersedes an earlier FAILED/UNVERIFIED one for it. A tool
+    with no known primary field, or an unrecognized one, falls back to
+    the full argument set — under-collapses rather than ever risking a
+    wrong merge that hides a genuinely distinct action (rule 12: two
+    DIFFERENT open_app targets, e.g. 'open notepad and open calculator',
+    must never be treated as one)."""
+    field = _ACTION_IDENTITY_ARG.get(name)
+    if field and isinstance(args, dict) and field in args:
+        return str(args[field]).strip().lower()
+    return json.dumps(args or {}, sort_keys=True)
+
+def _record_turn_tool_call(turn_tool_calls: list, call_args_list: list,
+                            dedup_index: dict, name: str, raw_result: str,
+                            args: dict) -> None:
+    """The ONLY way a real tool execution should land in turn_tool_calls
+    from here on — replaces a same-identity earlier entry in place
+    (latest outcome wins for THAT target) instead of appending a
+    duplicate, and keeps call_args_list index-aligned with
+    turn_tool_calls for _clause_satisfied_by_result's own arg-aware
+    rescue (FIX C)."""
+    key = (name, _action_identity_key(name, args))
+    idx = dedup_index.get(key)
+    if idx is not None:
+        turn_tool_calls[idx] = (name, raw_result)
+        call_args_list[idx] = args
+    else:
+        dedup_index[key] = len(turn_tool_calls)
+        turn_tool_calls.append((name, raw_result))
+        call_args_list.append(args)
+
+def _clause_satisfied_by_result(clause: str, turn_tool_calls: list,
+                                 call_args: list | None = None) -> bool:
     """OVER-SEGMENTATION RESCUE (CONFIRMED-A-DOUBLE-FAILURE ticket): a
     clause whose own recognized verb maps to a DIFFERENT tool than what
     actually ran can still be the SAME real-world action described
@@ -9837,7 +9997,22 @@ def _clause_satisfied_by_result(clause: str, turn_tool_calls: list) -> bool:
     rescued if the result confirms all of them. Requiring
     _is_confirmed_action_success also keeps this fail-safe — a merely-
     attempted-but-failed call can never rescue a clause from being
-    honestly reported."""
+    honestly reported.
+
+    call_args (OFF-BY-CONTENT RESCUE, COMPOUND HONESTY ticket, FIX C):
+    matching against the tool's RESULT text alone is fragile whenever
+    that text quotes externally-fetched content the player never wrote
+    — a play_video result echoes the ACTUAL YouTube title found
+    ("Kendrick Lamar - euphoria"), which has no obligation to contain
+    every word the player's own clause used ("music video"). The tool
+    CALL's own arguments (e.g. play_video's query="kendrick lamar music
+    video on youtube") are what the model actually extracted FROM the
+    clause, so they're checked too — call_args[i] is the arguments dict
+    for turn_tool_calls[i] (same index, kept aligned by
+    _record_turn_tool_call), optional and omitted by existing callers/
+    tests with no behavior change. This is still never a verb-map fix
+    (rule 11) — it works for ANY tool, regardless of which one the verb
+    map predicted."""
     verbs = {v.lower() for v in _TOOL_VERB_RE.findall(clause or "")}
     clause_words = {
         w for w in re.findall(r"[a-z']+", (clause or "").lower())
@@ -9847,7 +10022,7 @@ def _clause_satisfied_by_result(clause: str, turn_tool_calls: list) -> bool:
     }
     if not clause_words:
         return False
-    for _name, raw_result in turn_tool_calls:
+    for i, (_name, raw_result) in enumerate(turn_tool_calls):
         if not _is_confirmed_action_success(raw_result):
             continue
         result_words = {
@@ -9855,11 +10030,20 @@ def _clause_satisfied_by_result(clause: str, turn_tool_calls: list) -> bool:
             if len(w) >= _SATISFACTION_OVERLAP_MIN_LEN
             and w not in _COMPOUND_SEGMENT_FILLER_WORDS
         }
-        if clause_words <= result_words:
+        arg_words = set()
+        if call_args is not None and i < len(call_args) and call_args[i]:
+            arg_text = " ".join(str(v) for v in call_args[i].values())
+            arg_words = {
+                w for w in re.findall(r"[a-z']+", arg_text.lower())
+                if len(w) >= _SATISFACTION_OVERLAP_MIN_LEN
+                and w not in _COMPOUND_SEGMENT_FILLER_WORDS
+            }
+        if clause_words <= (result_words | arg_words):
             return True
     return False
 
-def _unaddressed_compound_clauses(user_visible: str, turn_tool_calls: list) -> list:
+def _unaddressed_compound_clauses(user_visible: str, turn_tool_calls: list,
+                                   call_args: list | None = None) -> list:
     """Structural clauses (see _split_compound_clauses) not yet covered
     by this turn's genuine tool calls. A clause with a RECOGNIZED verb
     gets a specific, order-independent check: its expected-tool set must
@@ -9894,10 +10078,11 @@ def _unaddressed_compound_clauses(user_visible: str, turn_tool_calls: list) -> l
     for c in clauses:
         expected = _clause_expected_tools(c)
         if expected:
-            if not (expected & executed) and not _clause_satisfied_by_result(c, turn_tool_calls):
+            if (not (expected & executed)
+                    and not _clause_satisfied_by_result(c, turn_tool_calls, call_args)):
                 unaddressed.append(c)
         elif turn_tool_calls and len(turn_tool_calls) < len(clauses):
-            if not _clause_satisfied_by_result(c, turn_tool_calls):
+            if not _clause_satisfied_by_result(c, turn_tool_calls, call_args):
                 unaddressed.append(c)
     return unaddressed
 
@@ -9939,19 +10124,36 @@ def _progress_honesty_summary(turn_tool_calls: list) -> str:
     this function (the tool's own wording is already the honest outcome,
     per rule 7/8 — this function's job is only to avoid the MODEL's
     synthesis papering over a real ACTION_TOOLS failure, not to
-    re-judge every other tool's result)."""
+    re-judge every other tool's result).
+
+    ONE REPORT, NOT ONE PER CLAUSE (COMPOUND HONESTY ticket, FIX D): two
+    unsatisfied ACTION_TOOLS/"(unattempted)" entries used to each get
+    their OWN "I couldn't finish this part:" prefix, which reads as two
+    separate complaints even though it's one honest wrap-up — now every
+    failure this turn is folded into a SINGLE such sentence. UNVERIFIED
+    (see _action_outcome) is a real third bucket: attempted, and neither
+    claimed as done nor reported as failed — its own single sentence,
+    never merged into the failure line."""
     if not turn_tool_calls:
         return "I wasn't able to complete that."
-    successes, other, failures = [], [], []
+    successes, other, unverified, failures = [], [], [], []
     for name, raw_result in turn_tool_calls:
         text = _strip_ok(raw_result)
-        if _is_confirmed_action_success(raw_result):
+        outcome = _action_outcome(raw_result)
+        if outcome == _OUTCOME_CONFIRMED:
             successes.append(text)
+        elif outcome == _OUTCOME_UNVERIFIED:
+            unverified.append(text)
         elif name in ACTION_TOOLS or name == "(unattempted)":
-            failures.append(f"I couldn't finish this part: {text}")
+            failures.append(text)
         else:
             other.append(text)
-    return " ".join(successes + other + failures)
+    parts = successes + other
+    if unverified:
+        parts.append("Not confirmed yet: " + " ".join(unverified))
+    if failures:
+        parts.append("I couldn't finish this part: " + " ".join(failures))
+    return " ".join(parts)
 
 # ── RISK REGISTRY (reversibility) ───────────────────────────────────────
 # Per-tool reversible flag — P2's Undo toast keys off this (plus a real
@@ -10853,6 +11055,10 @@ interrupt, not merely hiding the UI."""
     turn_tool_calls = []  # [(name, result), ...] genuinely executed this
                            # turn (across all rounds) — short-circuit only
                            # fires when this ends up with exactly one entry
+    call_args_list = []  # index-aligned with turn_tool_calls — see
+                          # _record_turn_tool_call/_clause_satisfied_by_result
+    _action_dedup_index = {}  # (name, identity_key) -> index in turn_tool_calls/
+                               # call_args_list — see _record_turn_tool_call
     _compound_reentry_used = False  # caps the clause-diff re-entry below at
                                      # ONE forced extra round per turn
     gate = _StreamGate(chunk_cb) if chunk_cb is not None else None
@@ -11011,7 +11217,8 @@ interrupt, not merely hiding the UI."""
                 # thing silently disabling this whole mechanism whenever
                 # verb-counting undercounted a genuine two-intent message.
                 if not _compound_reentry_used:
-                    unaddressed = _unaddressed_compound_clauses(user_visible, turn_tool_calls)
+                    unaddressed = _unaddressed_compound_clauses(
+                        user_visible, turn_tool_calls, call_args_list)
                     if unaddressed:
                         _compound_reentry_used = True
                         print(f"[Kogane] compound clause re-entry: "
@@ -11026,7 +11233,7 @@ interrupt, not merely hiding the UI."""
                 # progress-honesty path as any other failed step, never
                 # claimed as done.
                 still_unaddressed = (
-                    _unaddressed_compound_clauses(user_visible, turn_tool_calls)
+                    _unaddressed_compound_clauses(user_visible, turn_tool_calls, call_args_list)
                     if _compound_reentry_used else [])
                 if still_unaddressed:
                     print(f"[Kogane] compound: {len(still_unaddressed)} clause(s) "
@@ -11150,7 +11357,16 @@ interrupt, not merely hiding the UI."""
                         result = _strip_ok(raw_result)
                         executed[key] = raw_result
                         actions_log.append(f"{tc.function.name}: {result[:100]}")
+                        # A plain append, not _record_turn_tool_call — queue
+                        # calls are intentionally allowed multiple times per
+                        # turn (up to _QUEUE_POST_CAP), each a genuinely
+                        # separate addition even when the query repeats, so
+                        # identity-collapsing them would hide a real queued
+                        # track. call_args_list still gets an entry, kept
+                        # index-aligned with turn_tool_calls, so a LATER
+                        # dedup-recorded call's index math stays correct.
                         turn_tool_calls.append((tc.function.name, raw_result))
+                        call_args_list.append(call_args)
                         queue_posts_this_turn += _extract_queued_count(raw_result)
                 elif tc.function.name == "play_music" and played_this_turn is not None:
                     # HARD CAP (B3): a second play_music call this turn — even
@@ -11209,8 +11425,16 @@ interrupt, not merely hiding the UI."""
                         # (turn_tool_calls would then have 2 entries instead
                         # of 1, so a confirmed "Now playing ..." would go
                         # through a follow-up model call and risk being
-                        # respelled, e.g. "Asake" -> "Asana").
-                        turn_tool_calls.append((tc.function.name, raw_result))
+                        # respelled, e.g. "Asake" -> "Asana"). Recorded via
+                        # _record_turn_tool_call (FIX A dedupe), not a bare
+                        # append — a retried same-target call (e.g. play_music
+                        # failing on a not-yet-registered device, then
+                        # succeeding once it is) replaces its own earlier
+                        # entry instead of leaving a stale failure alongside
+                        # the later success.
+                        _record_turn_tool_call(turn_tool_calls, call_args_list,
+                                                _action_dedup_index, tc.function.name,
+                                                raw_result, args)
                     if tc.function.name == "search_web":
                         search_web_used = True
                     if tc.function.name == "play_music":

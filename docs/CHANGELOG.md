@@ -4,6 +4,96 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
+- **v10.10** · `(pending)` · COMPOUND HONESTY — BOTH HALVES REPORTED AS
+  FAILURES WHEN BOTH SUCCEEDED (repro: "play a burna boy song on my
+  spotify and then also open up a kendrick lamar music video on
+  youtube" — the song and the video both genuinely played; the reply
+  said "Opened Spotify, but it hasn't registered as a playback device
+  yet" AND "Never attempted — no tool call happened for 'open up a
+  kendrick lamar music video on youtube'" even though its own first
+  sentence already confirmed the video played; "I couldn't finish this
+  part:" printed twice).
+  PRE-CHECK: (1) `_finish_play_item` already accepted any of
+  (200, 202, 204) from the play call, never hard-coded to 204 — not the
+  bug. (2) `_spotify_ensure_active_device` runs BEFORE the play call and
+  returns None (no play attempt ever made) after a 10s launch+poll
+  budget — confirmed live-reproducible: `_SPOTIFY_NO_DEVICE_MSG` is
+  returned with ZERO HTTP play call in that invocation. play_music is
+  ALSO hard-capped to one attempt per turn regardless of outcome (a
+  pre-existing B3 rule) — so the Spotify half's failure was genuinely
+  final within the turn, not a stale duplicate of a later success. (3)
+  Traced the kendrick clause: verb "open" → {open_app, open_url}
+  (`_CLAUSE_VERB_TOOL_MAP`) but play_video serviced it; the existing
+  `_clause_satisfied_by_result` rescue DID run but failed — it requires
+  every distinctive clause word as a literal SUBSET of the tool's own
+  RESULT text, and play_video's result quotes the actual fetched
+  YouTube title ("Kendrick Lamar - euphoria"), which has no obligation
+  to contain "music"/"video" just because the player's phrasing did.
+  Reproduced end-to-end against the real functions: exactly this
+  fixture produces `_progress_honesty_summary` output with "I couldn't
+  finish this part:" printed twice. (4) String-based inference audited:
+  `_is_confirmed_action_success`/`_clause_satisfied_by_result`/
+  `_progress_honesty_summary` all keyed off `_OK_PREFIX` (a structural
+  marker, not content-guessing) EXCEPT the rescue's own free-text word
+  overlap against fetched external content — the one genuine
+  content-parsing gap.
+  FIX A — typed outcomes: `_UNVERIFIED_PREFIX` joins `_OK_PREFIX` as a
+  real third marker; `_action_outcome` is now the ONE place that reads
+  either into CONFIRMED/UNVERIFIED/FAILED, used by
+  `_is_confirmed_action_success` and `_progress_honesty_summary` instead
+  of ad hoc checks. Root cause of the DEDUPE half of the bug class (not
+  this exact repro, since play_music's hard cap already prevented a
+  same-turn retry, but a real gap for every OTHER ACTION_TOOLS call —
+  e.g. a genuinely retried open_app): `turn_tool_calls` used to just
+  accumulate every call; `_record_turn_tool_call` (new) now REPLACES a
+  same-identity earlier entry — same tool, same real-world target, from
+  `_action_identity_key` on the call's own ARGUMENTS (query/name/url/
+  etc., never the result text) — instead of appending a duplicate, while
+  two DIFFERENT targets under the same tool name ("open notepad and
+  open calculator") still get two independent entries, per rule 12.
+  FIX B — Spotify play verifier: `_spotify_verify_now_playing` polls
+  GET /me/player up to 3x (0.6s apart, ~1.8s worst case) after a 2xx
+  play response and confirms the ACTUAL playing item/context URI
+  matches what was requested before the outcome is ever CONFIRMED;
+  otherwise UNVERIFIED, with its own honest wording ("Sent 'X' to
+  Spotify, but couldn't confirm playback actually started"), never
+  claimed as playing. Wired into both `_finish_play_item` and the
+  kind='recent' branch. play_video/open_url already reuse the existing
+  async LaunchVerifier — no change needed there, confirmed by reading,
+  not re-implemented.
+  FIX C — `_clause_satisfied_by_result`/`_unaddressed_compound_clauses`
+  take an optional `call_args` (index-aligned with `turn_tool_calls`,
+  populated by `_record_turn_tool_call`) and check the clause's words
+  against the tool CALL's own arguments too, not just its result text —
+  what the model actually extracted FROM the clause, immune to
+  unpredictable fetched content. Never fixed by widening
+  `_CLAUSE_VERB_TOOL_MAP` (rule 11) — works for any tool regardless of
+  which one the verb map predicted, and existing callers/tests omitting
+  the new argument are unaffected (backward compatible default `None`).
+  FIX D — `_progress_honesty_summary` now folds every ACTION_TOOLS/
+  "(unattempted)" failure into ONE "I couldn't finish this part:"
+  sentence (was one full sentence per failed entry) and gives UNVERIFIED
+  its own single "Not confirmed yet:" sentence, never merged into either
+  bucket.
+  VERIFY (live, through the real `ask_groq` pipeline with a scripted
+  fake model client, not just isolated function calls): the exact
+  repro — Spotify no-device failure + YouTube success — now returns
+  "Playing 'Kendrick Lamar - euphoria' on YouTube. I couldn't finish
+  this part: Opened Spotify, but it hasn't registered as a playback
+  device yet..." — ONE failure line, ZERO "Never attempted" text. Both
+  genuinely succeeding passes the model's own natural reply through
+  untouched, zero failure text. An UNVERIFIED play_music result renders
+  as "Not confirmed yet: ..." — never "Now playing", never wrapped in
+  the failure template. Existing `_FakeSpotifyAPI`/`_FakeSpotifyMusicAPI`
+  test fixtures updated to serve GET /me/player with the same body the
+  last successful play PUT sent, so every pre-existing play_music test
+  confirms exactly like the real API would. New tests:
+  `test_typed_action_outcome_states`,
+  `test_turn_tool_call_dedupe_retry_replaces_stale_failure`,
+  `test_clause_satisfied_by_result_call_args_wrong_verb_map`,
+  `test_play_music_202_response_confirmed` (both the confirmable and
+  never-confirmable 202 cases). py run_tests.py PASS (73/73 sections).
+  Commit.
 - **v10.09** · `9da46e5` · OFFICE RESOLUTION QUALITY — SETTINGS ENTRIES
   NEVER WIN A FUZZY TIE (v10.07's PRE-CHECK first flagged this, logged as
   pending_queue item 0b and deliberately left unfixed at the time; live

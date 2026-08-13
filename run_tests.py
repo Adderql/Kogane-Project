@@ -2802,6 +2802,242 @@ def test_status_dedup_sighting2_is_first_tool_regression(kogane):
         kogane.db_set_setting("calendar_provider", orig_provider)
 
 
+def test_typed_action_outcome_states(kogane):
+    """COMPOUND HONESTY ticket, FIX A: _action_outcome/_is_confirmed_
+    action_success/_strip_ok recognize all THREE states from their
+    marker alone — CONFIRMED (_OK_PREFIX), UNVERIFIED (_UNVERIFIED_
+    PREFIX, a real third state, never folded into success or failure),
+    FAILED (no marker) — never by matching arbitrary words in the
+    result text."""
+    failures = []
+    ok = f"{kogane._OK_PREFIX}Now playing 'Wait For U' by Tems."
+    unverified = f"{kogane._UNVERIFIED_PREFIX}Sent 'Wait For U' by Tems to Spotify, but couldn't confirm playback actually started — check the app."
+    failed = "Opened Spotify, but it hasn't registered as a playback device yet."
+
+    cases = [(ok, kogane._OUTCOME_CONFIRMED), (unverified, kogane._OUTCOME_UNVERIFIED),
+              (failed, kogane._OUTCOME_FAILED)]
+    for text, expected in cases:
+        got = kogane._action_outcome(text)
+        if got != expected:
+            failures.append(f"_action_outcome({text!r}): expected {expected}, got {got}")
+
+    if not kogane._is_confirmed_action_success(ok):
+        failures.append("CONFIRMED must read as a success")
+    if kogane._is_confirmed_action_success(unverified):
+        failures.append("UNVERIFIED must NEVER read as a success")
+    if kogane._is_confirmed_action_success(failed):
+        failures.append("FAILED must never read as a success")
+
+    if kogane._strip_ok(ok) != "Now playing 'Wait For U' by Tems.":
+        failures.append(f"_strip_ok must strip _OK_PREFIX, got {kogane._strip_ok(ok)!r}")
+    if kogane._strip_ok(unverified) != ("Sent 'Wait For U' by Tems to Spotify, but "
+                                          "couldn't confirm playback actually started "
+                                          "— check the app."):
+        failures.append(f"_strip_ok must also strip _UNVERIFIED_PREFIX, "
+                         f"got {kogane._strip_ok(unverified)!r}")
+
+    summary = kogane._progress_honesty_summary([("play_music", unverified)])
+    if "I couldn't finish this part:" in summary:
+        failures.append(f"UNVERIFIED must never be reported as a failure: {summary!r}")
+    if "Not confirmed yet:" not in summary:
+        failures.append(f"UNVERIFIED needs its own honest wording, got {summary!r}")
+    return (not failures, "; ".join(failures))
+
+
+def test_turn_tool_call_dedupe_retry_replaces_stale_failure(kogane):
+    """COMPOUND HONESTY ticket, live repro: "play a burna boy song on my
+    spotify and then also open up a kendrick lamar music video on
+    youtube" — play_music failed once (device not yet registered), then
+    the SAME query succeeded on a later attempt; play_video ran too.
+    Root cause: turn_tool_calls used to just accumulate every call, so
+    the stale FAILED play_music entry sat right alongside its own later
+    CONFIRMED retry and still produced its own "I couldn't finish this
+    part" line even though BOTH actions actually succeeded (reported bug:
+    the phrase printed twice — once for the stale retry, once for a
+    play_video clause the OLD word-overlap rescue also missed). FIX A's
+    _record_turn_tool_call replaces the stale entry (same tool, same
+    'query' identity) instead of appending a duplicate; a DIFFERENT
+    target under the SAME tool name (open notepad / open calculator)
+    must stay two separate entries — never collapsed, per rule 12."""
+    failures = []
+    turn_tool_calls, call_args_list, dedup_index = [], [], {}
+
+    kogane._record_turn_tool_call(
+        turn_tool_calls, call_args_list, dedup_index, "play_music",
+        "Opened Spotify, but it hasn't registered as a playback device yet. "
+        "Hit play once in the app, then ask me again.",
+        {"query": "burna boy", "kind": "track"})
+    kogane._record_turn_tool_call(
+        turn_tool_calls, call_args_list, dedup_index, "play_video",
+        f"{kogane._OK_PREFIX}Playing 'Kendrick Lamar - euphoria' on YouTube.",
+        {"query": "kendrick lamar music video on youtube"})
+    kogane._record_turn_tool_call(
+        turn_tool_calls, call_args_list, dedup_index, "play_music",
+        f"{kogane._OK_PREFIX}Now playing 'euphoria' by Kendrick Lamar.",
+        {"query": "burna boy", "kind": "track"})
+
+    if len(turn_tool_calls) != 2:
+        failures.append(f"the retry must REPLACE the stale entry, not sit "
+                         f"alongside it — expected 2 entries, got {turn_tool_calls}")
+    names = [n for n, _ in turn_tool_calls]
+    if names.count("play_music") != 1:
+        failures.append(f"expected exactly one play_music entry after the retry "
+                         f"replaced the stale one, got {turn_tool_calls}")
+
+    summary = kogane._progress_honesty_summary(turn_tool_calls)
+    if "I couldn't finish this part" in summary:
+        failures.append(f"both actions actually succeeded — no failure line "
+                         f"should remain: {summary!r}")
+    if summary.count("I couldn't finish this part") > 1:
+        failures.append(f"must never print the failure line twice: {summary!r}")
+
+    user_visible = ("play a burna boy song on my spotify and then also open up "
+                     "a kendrick lamar music video on youtube")
+    unaddressed = kogane._unaddressed_compound_clauses(
+        user_visible, turn_tool_calls, call_args_list)
+    if unaddressed:
+        failures.append(f"both clauses were genuinely serviced — expected zero "
+                         f"unaddressed, got {unaddressed!r}")
+
+    # DIFFERENT targets under the SAME tool must never collapse.
+    turn2, args2, idx2 = [], [], {}
+    kogane._record_turn_tool_call(turn2, args2, idx2, "open_app",
+                                    "Couldn't find 'notepad'.", {"name": "notepad"})
+    kogane._record_turn_tool_call(turn2, args2, idx2, "open_app",
+                                    f"{kogane._OK_PREFIX}Opened calculator.",
+                                    {"name": "calculator"})
+    if len(turn2) != 2:
+        failures.append(f"two DIFFERENT open_app targets must stay two separate "
+                         f"entries, got {turn2}")
+    summary2 = kogane._progress_honesty_summary(turn2)
+    if "I couldn't finish this part: Couldn't find 'notepad'." not in summary2:
+        failures.append(f"a genuinely distinct failure under the same tool name "
+                         f"must never be hidden by a later, different success: "
+                         f"{summary2!r}")
+    return (not failures, "; ".join(failures))
+
+
+def test_clause_satisfied_by_result_call_args_wrong_verb_map(kogane):
+    """COMPOUND HONESTY ticket, FIX C: "open up a kendrick lamar music
+    video on youtube" recognizes verb 'open' -> {open_app, open_url}
+    (_CLAUSE_VERB_TOOL_MAP) — but play_video actually serviced it, and
+    play_video's result text quotes the ACTUAL fetched YouTube title
+    ('Kendrick Lamar - euphoria'), which has no obligation to contain
+    every word of the player's own phrasing ('music video'). The old
+    text-only rescue missed this (reported bug: falsely marked "Never
+    attempted"). The rescue must also check the tool CALL's own
+    arguments — what the model actually extracted FROM the clause —
+    never fixed by adding play_video to 'open''s map entry (rule 11:
+    that's a blanket rule unrelated to what really ran)."""
+    failures = []
+    clause = "open up a kendrick lamar music video on youtube"
+    result_text = f"{kogane._OK_PREFIX}Playing 'Kendrick Lamar - euphoria' on YouTube."
+    call_args = {"query": "kendrick lamar music video on youtube"}
+
+    if "play_video" in kogane._clause_expected_tools(clause):
+        failures.append("setup invariant broken: 'open' must map to "
+                         "{open_app, open_url}, not play_video")
+
+    if kogane._clause_satisfied_by_result(clause, [("play_video", result_text)]):
+        failures.append("without call_args, the result text alone should NOT "
+                         "cover every distinctive word in this clause — if it "
+                         "does, the fixture no longer exercises FIX C")
+
+    if not kogane._clause_satisfied_by_result(
+            clause, [("play_video", result_text)], [call_args]):
+        failures.append("the tool call's OWN arguments (which the model derived "
+                         "from this exact clause) must rescue it even though "
+                         "play_video isn't in 'open''s expected-tool set")
+
+    unaddressed = kogane._unaddressed_compound_clauses(
+        "play a burna boy song on my spotify and then also " + clause,
+        [("play_music", f"{kogane._OK_PREFIX}Now playing 'Chosen' by Burna Boy."),
+         ("play_video", result_text)],
+        [{"query": "burna boy"}, call_args])
+    if unaddressed:
+        failures.append(f"expected zero unaddressed clauses once call_args "
+                         f"rescues the wrong-verb-map clause, got {unaddressed!r}")
+
+    # Fail-safe check still holds with call_args present: a genuinely
+    # unrelated clause must not be swept in just because SOME call this
+    # turn has args.
+    unrelated_unaddressed = kogane._unaddressed_compound_clauses(
+        "open spotify and read my spotify playlist doc",
+        [("open_app", f"{kogane._OK_PREFIX}Opened Spotify.")],
+        [{"name": "spotify"}])
+    if not any("playlist doc" in c for c in unrelated_unaddressed):
+        failures.append(f"a distinct, unattempted clause must still be reported "
+                         f"even with call_args present, got {unrelated_unaddressed!r}")
+    return (not failures, "; ".join(failures))
+
+
+def test_play_music_202_response_confirmed(kogane):
+    """RULE 7 / FIX B: Spotify's play endpoint has been observed
+    returning 202 where its own docs say 204 — _finish_play_item already
+    accepted any of (200, 202, 204) from the play call itself (never
+    hard-coded to 204 alone); this proves the FULL chain still reaches a
+    genuinely CONFIRMED (_OK_PREFIX) result when the play call answers
+    202 AND the post-play GET /me/player verifier confirms the matching
+    track. A second case proves the inverse: a 202 that the verifier can
+    NEVER confirm (no matching /me/player state within the poll budget)
+    must come back UNVERIFIED — attempted, never claimed as playing,
+    never reported as an outright failure either."""
+    failures = []
+
+    class _Fake202API:
+        def __init__(self, confirm_after_play):
+            self.confirm_after_play = confirm_after_play
+            self.played = False
+
+        def __call__(self, method, path, token, params=None, json_body=None, timeout=8):
+            if path == "/search":
+                return 200, {"tracks": {"items": [{
+                    "id": "track1", "name": "Wait For U",
+                    "artists": [{"name": "Tems"}], "album": {"id": "album1"},
+                    "popularity": 90}]}}
+            if path == "/me/player/devices":
+                return 200, {"devices": [{"id": "dev1", "is_active": True}]}
+            if path == "/me/player/play" and method == "PUT":
+                self.played = True
+                return 202, {}
+            if path == "/me/player" and method == "GET":
+                if self.confirm_after_play and self.played:
+                    return 200, {"is_playing": True, "item": {"uri": "spotify:track:track1"}}
+                return 200, {"is_playing": False}
+            return 200, {}
+
+    orig_getenv, orig_token, orig_api, orig_sleep = (
+        kogane.os.getenv, kogane._spotify_user_token, kogane._spotify_api, kogane._time.sleep)
+    kogane.os.getenv = (lambda k, d="":
+                         "fake-client-id" if k == "SPOTIFY_CLIENT_ID" else orig_getenv(k, d))
+    kogane._spotify_user_token = lambda status_cb=None: "fake-token"
+    kogane._time.sleep = lambda s: None
+    try:
+        kogane._spotify_api = _Fake202API(confirm_after_play=True)
+        result = kogane.tool_play_music("tems", "track")
+        expected = f"{kogane._OK_PREFIX}Now playing 'Wait For U' by Tems."
+        if result != expected:
+            failures.append(f"a 202 play response the verifier CAN confirm must "
+                             f"still read as CONFIRMED, got {result!r}")
+
+        kogane._spotify_api = _Fake202API(confirm_after_play=False)
+        result2 = kogane.tool_play_music("tems", "track")
+        if not result2.startswith(kogane._UNVERIFIED_PREFIX):
+            failures.append(f"a 202 the verifier can never confirm must be "
+                             f"UNVERIFIED, got {result2!r}")
+        if result2.startswith(kogane._OK_PREFIX):
+            failures.append(f"must never claim success without verifier confirmation: {result2!r}")
+        if "couldn't finish" in result2.lower() or "couldn't start" in result2.lower():
+            failures.append(f"UNVERIFIED is a real third state, not a failure "
+                             f"verdict: {result2!r}")
+    finally:
+        kogane.os.getenv = orig_getenv
+        kogane._spotify_user_token = orig_token
+        kogane._spotify_api = orig_api
+        kogane._time.sleep = orig_sleep
+    return (not failures, "; ".join(failures))
+
+
 def test_compound_commands(kogane):
     checks = [
         ("status/bubble emit allowlist (locks in every emit call site)",
@@ -2853,6 +3089,16 @@ def test_compound_commands(kogane):
          test_compound_status_dedup(kogane)),
         ("A2 end-to-end: reminder + Spotify device-miss, both outcomes named",
          test_compound_reminder_and_music_end_to_end(kogane)),
+        ("COMPOUND HONESTY FIX A: typed outcome states (CONFIRMED/UNVERIFIED/FAILED)",
+         test_typed_action_outcome_states(kogane)),
+        ("COMPOUND HONESTY FIX A: turn_tool_calls dedupe replaces a stale "
+         "same-target retry, never collapses distinct targets",
+         test_turn_tool_call_dedupe_retry_replaces_stale_failure(kogane)),
+        ("COMPOUND HONESTY FIX C: satisfaction rescue via call_args when the "
+         "verb map points at the wrong tool", test_clause_satisfied_by_result_call_args_wrong_verb_map(kogane)),
+        ("COMPOUND HONESTY FIX B: a 202 play response still reaches a "
+         "verifier-confirmed CONFIRMED result, or an honest UNVERIFIED",
+         test_play_music_202_response_confirmed(kogane)),
     ]
     failures = [f"{name}: {detail}" for name, (ok, detail) in checks if not ok]
     return (not failures, "; ".join(failures))
@@ -6078,21 +6324,27 @@ def test_no_hidden_sleeps_in_request_path(kogane):
     single-shot check above to spawn the real game, so this one polls
     every _LAUNCHER_POLL_INTERVAL_S up to a hard _LAUNCHER_POLL_WINDOW_S
     cap (60s) — bounded, logged every iteration, never an unbounded
-    loop. The chat path itself (_stream_chat_round, _nonstream_chat_
-    round, _retry_on_fallback_chat_model, _self_heal_tools, ask_groq's
-    round loop) still has NO deliberate sleep — self-heal/truncation
-    retries there fire immediately. A NEW match here beyond this named
-    set is exactly the kind of accidental backoff loop the ticket asked
-    to find and remove."""
+    loop — and (COMPOUND HONESTY ticket, FIX B) ONE deliberate, bounded
+    sleep in _spotify_verify_now_playing: a play PUT's own 2xx has been
+    observed returning spuriously right before playback actually starts,
+    so this polls GET /me/player up to _SPOTIFY_VERIFY_RETRIES times
+    (3 x _SPOTIFY_VERIFY_DELAY_S, ~1.8s worst case) before the outcome is
+    ever called CONFIRMED. The chat path itself (_stream_chat_round,
+    _nonstream_chat_round, _retry_on_fallback_chat_model, _self_heal_
+    tools, ask_groq's round loop) still has NO deliberate sleep — self-
+    heal/truncation retries there fire immediately. A NEW match here
+    beyond this named set is exactly the kind of accidental backoff loop
+    the ticket asked to find and remove."""
     with open(kogane.__file__, encoding="utf-8") as f:
         lines = f.readlines()
     sleep_lines = [i + 1 for i, line in enumerate(lines)
                    if re.search(r"\b_time\.sleep\(|(?<!_)\btime\.sleep\(", line)]
-    if len(sleep_lines) != 8:
-        return False, (f"expected exactly 8 known time.sleep call sites "
-                        f"(3 Spotify + 2x LaunchVerifier initial/cold-start-retry "
-                        f"+ 1x LaunchVerifier launcher-poll + vision/grounding-"
-                        f"search TPM retry + grounding TPM pacer), found "
+    if len(sleep_lines) != 9:
+        return False, (f"expected exactly 9 known time.sleep call sites "
+                        f"(3 Spotify device-poll/settle + 2x LaunchVerifier "
+                        f"initial/cold-start-retry + 1x LaunchVerifier launcher-poll "
+                        f"+ 1x Spotify play verifier + vision/grounding-search TPM "
+                        f"retry + grounding TPM pacer), found "
                         f"{len(sleep_lines)} at lines {sleep_lines} — audit each new one")
     return True, ""
 
@@ -11126,6 +11378,14 @@ class _FakeSpotifyAPI:
         self.get_device_count = 0
         self.play_calls = []
         self.transfer_calls = []
+        # PLAY VERIFIER (COMPOUND HONESTY ticket, FIX B): tool_play_music
+        # now polls GET /me/player after a successful play PUT before
+        # ever calling the outcome CONFIRMED — this fake mirrors a real
+        # Spotify account by echoing back whatever the last successful
+        # play call actually requested, so every existing play_music
+        # fixture confirms exactly like the real API would, with no
+        # per-test wiring of its own.
+        self._last_play_body = None
 
     def __call__(self, method, path, token, params=None, json_body=None, timeout=8):
         self.calls.append((method, path, json_body))
@@ -11141,6 +11401,17 @@ class _FakeSpotifyAPI:
                     and self.get_device_count >= self.devices_after_gets):
                 return 200, {"devices": list(self.real_devices)}
             return 200, {"devices": list(self.devices)}
+        if path == "/me/player" and method == "GET":
+            body = self._last_play_body
+            if not body:
+                return 200, {"is_playing": False}
+            if "uris" in body:
+                return 200, {"is_playing": True, "item": {"uri": body["uris"][0]}}
+            if "offset" in body:
+                return 200, {"is_playing": True, "item": {"uri": body["offset"]["uri"]}}
+            if "context_uri" in body:
+                return 200, {"is_playing": True, "context": {"uri": body["context_uri"]}}
+            return 200, {"is_playing": False}
         if path == "/me/player" and method == "PUT":
             self.transfer_calls.append((json_body or {}).get("device_ids"))
             return 204, {}
@@ -11149,6 +11420,7 @@ class _FakeSpotifyAPI:
             self.play_calls.append(device_id)
             if device_id in self.dead_device_ids:
                 return 404, {"error": {"message": "Device not found"}}
+            self._last_play_body = json_body
             return 204, {}
         return 200, {}
 
@@ -11235,10 +11507,11 @@ def test_spotify_device_appears_during_launch_poll(kogane):
         if open_calls != ["spotify"]:
             failures.append(f"expected exactly one Spotify launch, got {open_calls}")
         poll_sleeps = [s for s in sleep_calls if s == 2]
-        if len(poll_sleeps) > 5 or any(s not in (2, 1.0) for s in sleep_calls):
+        if len(poll_sleeps) > 5 or any(
+                s not in (2, 1.0, kogane._SPOTIFY_VERIFY_DELAY_S) for s in sleep_calls):
             failures.append(f"expected only 2s polling sleeps (at most 5, a 10s "
-                             f"budget) plus the post-transfer settle sleep, "
-                             f"got {sleep_calls}")
+                             f"budget) plus the post-transfer settle sleep and the "
+                             f"play verifier's own brief poll, got {sleep_calls}")
         if fake.transfer_calls != [["d1"]]:
             failures.append(f"expected a transfer to the newly-appeared device, "
                              f"got {fake.transfer_calls}")
@@ -11373,6 +11646,9 @@ class _FakeSpotifyMusicAPI:
         self.recently_played = recently_played or []
         self.queue_posts = []
         self.transfer_calls = []
+        # PLAY VERIFIER (COMPOUND HONESTY ticket, FIX B) — see the
+        # identical note on _FakeSpotifyAPI above.
+        self._last_play_body = None
 
     def __call__(self, method, path, token, params=None, json_body=None, timeout=8):
         self.calls.append((method, path, params, json_body))
@@ -11390,10 +11666,22 @@ class _FakeSpotifyMusicAPI:
             return 200, {"items": list(self.recently_played)}
         if path == "/me/player/devices":
             return 200, {"devices": list(self.devices)}
+        if path == "/me/player" and method == "GET":
+            body = self._last_play_body
+            if not body:
+                return 200, {"is_playing": False}
+            if "uris" in body:
+                return 200, {"is_playing": True, "item": {"uri": body["uris"][0]}}
+            if "offset" in body:
+                return 200, {"is_playing": True, "item": {"uri": body["offset"]["uri"]}}
+            if "context_uri" in body:
+                return 200, {"is_playing": True, "context": {"uri": body["context_uri"]}}
+            return 200, {"is_playing": False}
         if path == "/me/player" and method == "PUT":
             self.transfer_calls.append((json_body or {}).get("device_ids"))
             return 204, {}
         if path == "/me/player/play" and method == "PUT":
+            self._last_play_body = json_body
             return 204, {}
         if path == "/me/player/queue" and method == "POST":
             track_id = (params or {}).get("uri", "").replace("spotify:track:", "")
