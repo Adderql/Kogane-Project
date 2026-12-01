@@ -896,7 +896,7 @@ def test_play_music_per_turn_cap(kogane):
 
     def fake_run_tool(name, args, status_cb, reminder_cb, user_message="", files_out=None, **_kw):
         calls.append(name)
-        if name == "play_music":
+        if name == "play":
             return "OK: Now playing 'Money Trees'."
         return "ok"
 
@@ -904,9 +904,9 @@ def test_play_music_per_turn_cap(kogane):
     kogane._run_tool = fake_run_tool
     round1 = [
         toolcall_chunk(
-            _FakeToolCallDelta(0, id="call_1", name="play_music",
+            _FakeToolCallDelta(0, id="call_1", name="play",
                                 arguments=json.dumps({"query": "money trees", "kind": "track"})),
-            _FakeToolCallDelta(1, id="call_2", name="play_music",
+            _FakeToolCallDelta(1, id="call_2", name="play",
                                 arguments=json.dumps({"query": "a different song", "kind": "track"})),
         ),
         finish_chunk("tool_calls"),
@@ -916,7 +916,7 @@ def test_play_music_per_turn_cap(kogane):
     try:
         reply = kogane.ask_groq("play money trees then something else",
                                  "play money trees then something else", _noop, _noop)
-        play_calls = [c for c in calls if c == "play_music"]
+        play_calls = [c for c in calls if c == "play"]
         ok = (len(play_calls) == 1
               and len(client.chat.completions.calls) == 1
               and reply == "Now playing 'Money Trees'.")
@@ -1024,7 +1024,7 @@ def test_tool_schema_gating(kogane):
     failures = []
     cases = [
         ("hey", set()),
-        ("play some asake", {"play_music", "media_control", "reconnect_spotify"}),
+        ("play some asake", {"play", "media_control", "reconnect_spotify"}),
         ("remind me in 10 minutes to check the oven", {"set_reminder"}),
         ("put a birthday event on my calendar",
          {"create_calendar_event", "set_calendar_provider", "delete_calendar_event"}),
@@ -1071,7 +1071,7 @@ def test_tool_gate_word_boundaries(kogane):
             failures.append(f"{msg!r}: expected no gated tools, got {gated}")
 
     positive_cases = [
-        ("let's play some music", {"play_music", "media_control", "reconnect_spotify"}),
+        ("let's play some music", {"play", "media_control", "reconnect_spotify"}),
         ("forget my last message", {"forget_fact"}),
         ("add a calendar event for tomorrow",
          {"create_calendar_event", "set_calendar_provider", "delete_calendar_event"}),
@@ -1477,7 +1477,7 @@ def test_short_circuit_single_action(kogane):
     kogane._run_tool = (lambda name, args, status_cb, reminder_cb, user_message="",
                          files_out=None, **_kw: "OK: Now playing 'Free Mind' by Tems.")
     round1 = [
-        toolcall_chunk(_FakeToolCallDelta(0, id="call_1", name="play_music",
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_1", name="play",
                         arguments=json.dumps({"query": "tems", "kind": "track"}))),
         finish_chunk("tool_calls"),
     ]
@@ -1738,7 +1738,7 @@ def test_compound_segmentation_end_to_end(kogane):
         calls.append(name)
         if name == "open_url":
             return "OK: Opened youtube.com in your browser."
-        if name == "play_video":
+        if name == "play":
             return "OK: Playing 'Feminism Explained' on YouTube."
         return "ok"
 
@@ -1749,7 +1749,7 @@ def test_compound_segmentation_end_to_end(kogane):
         finish_chunk("tool_calls"),
     ]
     round2 = [
-        toolcall_chunk(_FakeToolCallDelta(0, id="call_2", name="play_video",
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_2", name="play",
                         arguments=json.dumps({"query": "feminism discussion"}))),
         finish_chunk("tool_calls"),
     ]
@@ -1762,7 +1762,7 @@ def test_compound_segmentation_end_to_end(kogane):
         with contextlib.redirect_stdout(buf):
             kogane.ask_groq(text, text, _noop, _noop)
         out = buf.getvalue()
-        if calls != ["open_url", "play_video"]:
+        if calls != ["open_url", "play"]:
             failures.append(f"expected both clauses to execute in order, got {calls!r}")
         if "short-circuit: open_url" in out:
             failures.append("open_url must NOT short-circuit on a compound turn — "
@@ -2013,7 +2013,7 @@ def test_compound_marker_never_survives(kogane):
     def fake_run_tool(name, args, status_cb, reminder_cb, user_message="", files_out=None, **_kw):
         if name == "set_reminder":
             return "OK: Reminder set: 'drink water' in 10 minutes (saved — survives restarts)."
-        if name == "play_music":
+        if name == "play":
             return "OK: Now playing 'HUMBLE.' by Kendrick Lamar."
         return "ok"
 
@@ -2024,7 +2024,7 @@ def test_compound_marker_never_survives(kogane):
         finish_chunk("tool_calls"),
     ]
     round2 = [
-        toolcall_chunk(_FakeToolCallDelta(0, id="call_2", name="play_music",
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_2", name="play",
                         arguments=json.dumps({"query": "kendrick lamar"}))),
         finish_chunk("tool_calls"),
     ]
@@ -2065,7 +2065,7 @@ def test_compound_unverified_step_wording(kogane):
     def fake_run_tool(name, args, status_cb, reminder_cb, user_message="", files_out=None, **_kw):
         if name == "set_reminder":
             return reminder_result
-        if name == "play_music":
+        if name == "play":
             return music_fail_result
         return "ok"
 
@@ -2076,7 +2076,7 @@ def test_compound_unverified_step_wording(kogane):
         finish_chunk("tool_calls"),
     ]
     round2 = [
-        toolcall_chunk(_FakeToolCallDelta(0, id="call_2", name="play_music",
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_2", name="play",
                         arguments=json.dumps({"query": "kendrick lamar"}))),
         finish_chunk("tool_calls"),
     ]
@@ -2124,7 +2124,7 @@ def test_max_rounds_fallback_routes_through_finalize(kogane):
     kogane._run_tool = fake_run_tool
     same_args = json.dumps({"query": "some obscure track"})
     one_round = [
-        toolcall_chunk(_FakeToolCallDelta(0, id="call_x", name="play_music",
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_x", name="play",
                         arguments=same_args)),
         finish_chunk("tool_calls"),
     ]
@@ -2165,7 +2165,7 @@ def test_compound_clause_reentry_completes_skipped_intent(kogane):
     reminder_ok = "OK: Reminder set: 'Reminder' in 10 minutes (saved — survives restarts)."
 
     def fake_run_tool(name, args, status_cb, reminder_cb, user_message="", files_out=None, **_kw):
-        if name == "play_music":
+        if name == "play":
             return music_fail
         if name == "set_reminder":
             return reminder_ok
@@ -2173,7 +2173,7 @@ def test_compound_clause_reentry_completes_skipped_intent(kogane):
 
     kogane._run_tool = fake_run_tool
     round1 = [
-        toolcall_chunk(_FakeToolCallDelta(0, id="call_1", name="play_music",
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_1", name="play",
                         arguments=json.dumps({"query": "kendrick"}))),
         finish_chunk("tool_calls"),
     ]
@@ -2221,13 +2221,13 @@ def test_compound_clause_reentry_hard_cap_reports_honest_failure(kogane):
     music_fail = "Opened Spotify, but it hasn't registered as a playback device yet."
 
     def fake_run_tool(name, args, status_cb, reminder_cb, user_message="", files_out=None, **_kw):
-        if name == "play_music":
+        if name == "play":
             return music_fail
         return "ok"
 
     kogane._run_tool = fake_run_tool
     round1 = [
-        toolcall_chunk(_FakeToolCallDelta(0, id="call_1", name="play_music",
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_1", name="play",
                         arguments=json.dumps({"query": "kendrick"}))),
         finish_chunk("tool_calls"),
     ]
@@ -2675,7 +2675,7 @@ def test_compound_reminder_and_music_end_to_end(kogane):
                        files_out=None, **_kw):
         if name == "set_reminder":
             return reminder_result
-        if name == "play_music":
+        if name == "play":
             return music_fail_result
         return "ok"
 
@@ -2686,7 +2686,7 @@ def test_compound_reminder_and_music_end_to_end(kogane):
         finish_chunk("tool_calls"),
     ]
     round2 = [
-        toolcall_chunk(_FakeToolCallDelta(0, id="call_2", name="play_music",
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_2", name="play",
                         arguments=json.dumps({"query": "kendrick lamar"}))),
         finish_chunk("tool_calls"),
     ]
@@ -3890,7 +3890,7 @@ def test_gate_carry_over_unit(kogane):
     # Pure matching, no carry-over requested: identical to pre-carry-over
     # behavior (regression guard for every existing caller).
     plain = {s["function"]["name"] for s in kogane._select_tool_specs("play some asake")}
-    if plain - core != {"play_music", "media_control", "reconnect_spotify"}:
+    if plain - core != {"play", "media_control", "reconnect_spotify"}:
         failures.append(f"carry_forward-less call regressed: {plain}")
 
     # Turn A: "can you write me a document about llamas" -> matches document.
@@ -5604,8 +5604,89 @@ def test_retarget_youtube_fastpath(kogane):
     return (not failures, "; ".join(failures))
 
 
+def test_play_merge_routing(kogane):
+    """TOOL COUNT REDUCTION ticket, FIX A: one "play" schema, CODE picks
+    the platform from the player's own message (never the model), an
+    explicit platform arg wins, and a YouTube play never inherits
+    Spotify's once-per-turn cap."""
+    failures = []
+    r = kogane._resolve_play_platform
+    for plat, msg, want in (("", "play burna boy", "spotify"),
+                            ("", "play kendrick on youtube", "youtube"),
+                            ("", "watch a clip about OSPF", "youtube"),
+                            ("youtube", "play that one", "youtube"),
+                            ("spotify", "play the video song", "spotify"),
+                            ("bogus", "play asake", "spotify")):
+        if r(plat, msg) != want:
+            failures.append(f"_resolve_play_platform({plat!r}, {msg!r}) != {want!r}")
+    for gone in ("play_music", "play_video"):
+        if gone in kogane.TOOL_SPECS_BY_NAME:
+            failures.append(f"{gone} schema must be gone after the merge")
+
+    # _run_tool dispatch: same "play" name, different real backend.
+    hits = []
+    orig_m, orig_v = kogane.tool_play_music, kogane.tool_play_video
+    kogane.tool_play_music = (lambda q, kind="track", status_cb=None, action="play", count=1:
+                              hits.append(("music", q)) or f"{kogane._OK_PREFIX}Now playing x.")
+    kogane.tool_play_video = (lambda q: hits.append(("video", q))
+                              or f"{kogane._OK_PREFIX}Playing 'x' on YouTube.")
+    statuses = []
+    try:
+        kogane._run_tool("play", {"query": "burna boy"}, statuses.append, _noop,
+                         user_message="play burna boy")
+        spotify_status = list(statuses)
+        statuses.clear()
+        kogane._run_tool("play", {"query": "kendrick"}, statuses.append, _noop,
+                         user_message="play kendrick on youtube")
+    finally:
+        kogane.tool_play_music, kogane.tool_play_video = orig_m, orig_v
+    if hits != [("music", "burna boy"), ("video", "kendrick")]:
+        failures.append(f"play dispatch routed wrong: {hits}")
+    if not any("checking Spotify" in s for s in spotify_status):
+        failures.append(f"Spotify play must show 'checking Spotify…': {spotify_status}")
+    if any("checking Spotify" in s for s in statuses):
+        failures.append(f"YouTube play must not show 'checking Spotify…': {statuses}")
+
+    # Round loop: two YouTube "play" calls in one turn both execute
+    # (play_video was always uncapped); two Spotify ones get capped.
+    def run_two(message):
+        calls = []
+
+        def fake_run_tool(name, args, status_cb, reminder_cb, user_message="",
+                           files_out=None, **_kw):
+            calls.append(name)
+            return "OK: Playing 'Clip' on YouTube."
+
+        orig_run_tool, orig_client = kogane._run_tool, kogane.groq_client
+        kogane._run_tool = fake_run_tool
+        kogane.groq_client = FakeGroqClient([[
+            toolcall_chunk(
+                _FakeToolCallDelta(0, id="c1", name="play",
+                                    arguments=json.dumps({"query": "one"})),
+                _FakeToolCallDelta(1, id="c2", name="play",
+                                    arguments=json.dumps({"query": "two"}))),
+            finish_chunk("tool_calls")],
+            [text_chunk("done"), finish_chunk("stop")]])
+        kogane.conversation_history.clear()
+        try:
+            kogane.ask_groq(message, message, _noop, _noop)
+        finally:
+            kogane._run_tool, kogane.groq_client = orig_run_tool, orig_client
+            kogane.conversation_history.clear()
+        return calls
+    yt = run_two("play two youtube videos about cats")
+    if yt != ["play", "play"]:
+        failures.append(f"YouTube play must stay uncapped, got {yt}")
+    sp = run_two("play money trees then something else")
+    if sp != ["play"]:
+        failures.append(f"Spotify play must keep its once-per-turn cap, got {sp}")
+    return (not failures, "; ".join(failures))
+
+
 def test_youtube_play_video_ticket(kogane):
     checks = [
+        ("play merge routing (one schema, code picks platform, caps per platform)",
+         test_play_merge_routing(kogane)),
         ("play_video fast-path matcher (video signal, explicit platform wins, "
          "bare-video falls to model)", test_play_video_fastpath_matcher(kogane)),
         ("play_video tool resolution (real title, honest search-results fallback)",
@@ -5992,24 +6073,24 @@ def test_self_heal_tools_unit(kogane):
     for exc_cls in (_FakeToolUseFailedError, _FakeToolUseFailedErrorNested):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            widened = kogane._self_heal_tools(exc_cls("play_music"), core_tools)
+            widened = kogane._self_heal_tools(exc_cls("play"), core_tools)
         if widened is None:
             failures.append(f"{exc_cls.__name__}: expected a widened tools list")
         else:
             names = {t["function"]["name"] for t in widened}
-            expected_group = {"play_music", "media_control", "reconnect_spotify"}
+            expected_group = {"play", "media_control", "reconnect_spotify"}
             if not expected_group <= names:
                 failures.append(f"{exc_cls.__name__}: widened set missing members: {names}")
             if not (set(kogane._CORE_TOOL_NAMES) <= names):
                 failures.append(f"{exc_cls.__name__}: widening must not drop core tools")
-        if "gate self-heal: +play_music" not in buf.getvalue():
+        if "gate self-heal: +play," not in buf.getvalue():
             failures.append(f"{exc_cls.__name__}: missing self-heal log line: {buf.getvalue()!r}")
 
     # Already attached — nothing to heal.
     already_widened = kogane._self_heal_tools(
-        _FakeToolUseFailedError("play_music"),
+        _FakeToolUseFailedError("play"),
         [kogane.TOOL_SPECS_BY_NAME[n] for n in
-         ("play_music", "media_control", "reconnect_spotify")])
+         ("play", "media_control", "reconnect_spotify")])
     if already_widened is not None:
         failures.append("must not re-widen when the tool is already attached")
 
@@ -6037,27 +6118,27 @@ def test_self_heal_end_to_end(kogane):
                          files_out=None, **_kw: "OK: Now playing 'Terminator' by Asake.")
 
     retry_message = _FakeMessage(content="", tool_calls=[
-        _FakeToolCallNonStream("call_1", "play_music",
+        _FakeToolCallNonStream("call_1", "play",
                                 json.dumps({"query": "asake", "kind": "track"})),
     ])
     # Each queued item IS one API call's outcome directly — an Exception
     # instance raises, anything else is returned as-is (see
     # _FakeCompletions.create). No wrapping list per call.
-    client = FakeGroqClient([_FakeToolUseFailedError("play_music"), retry_message])
+    client = FakeGroqClient([_FakeToolUseFailedError("play"), retry_message])
     kogane.groq_client = client
     import io, contextlib
     buf = io.StringIO()
     try:
         message = "get me the thing we talked about before"
         gated = {s["function"]["name"] for s in kogane._select_tool_specs(message)}
-        if "play_music" in gated:
+        if "play" in gated:
             return False, f"test message unexpectedly matched the music gate: {gated}"
         with contextlib.redirect_stdout(buf):
             reply = kogane.ask_groq(message, message, _noop, _noop)
         out = buf.getvalue()
         ok = (reply == "Now playing 'Terminator' by Asake."
               and len(client.chat.completions.calls) == 2
-              and "gate self-heal: +play_music" in out
+              and "gate self-heal: +play," in out
               # the OLD "falling back to a single non-streaming call" log
               # must NOT appear — this is a self-heal retry, not the
               # generic network-failure fallback path.
@@ -6165,10 +6246,10 @@ def test_self_heal_retry_lower_temperature(kogane):
     kogane._run_tool = (lambda name, args, status_cb, reminder_cb, user_message="",
                          files_out=None, **_kw: "OK: Now playing 'Terminator' by Asake.")
     retry_message = _FakeMessage(content="", tool_calls=[
-        _FakeToolCallNonStream("call_1", "play_music",
+        _FakeToolCallNonStream("call_1", "play",
                                 json.dumps({"query": "asake", "kind": "track"})),
     ])
-    client = FakeGroqClient([_FakeToolUseFailedError("play_music"), retry_message])
+    client = FakeGroqClient([_FakeToolUseFailedError("play"), retry_message])
     kogane.groq_client = client
     try:
         message = "get me the thing we talked about before"
@@ -6468,7 +6549,7 @@ def test_music_web_search_cap(kogane):
                           statuses.append, _noop, music_gated=True)
         if any(s.startswith("searched the web") for s in statuses):
             failures.append(f"blocked web_answers must not claim it searched: {statuses}")
-        if not any("play_music" in s for s in statuses):
+        if not any(kogane._MUSIC_WEB_SEARCH_BLOCKED_MSG in s for s in statuses):
             failures.append(f"blocked status should surface the redirect: {statuses}")
     finally:
         kogane.tool_web_answers, kogane.tool_search_web = orig_web, orig_search
@@ -6498,7 +6579,7 @@ def test_blocked_music_search_preserves_short_circuit(kogane):
         finish_chunk("tool_calls"),
     ]
     round2 = [
-        toolcall_chunk(_FakeToolCallDelta(0, id="call_2", name="play_music",
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_2", name="play",
                         arguments=json.dumps({"query": "asake", "kind": "track"}))),
         finish_chunk("tool_calls"),
     ]
@@ -8674,7 +8755,7 @@ def test_is_truncated_tool_call(kogane):
 
     # Valid JSON gate-miss — a real _self_heal_tools case, must NOT also
     # read as truncated (the two retry paths are mutually exclusive).
-    gate_miss = _FakeToolUseFailedError("play_music")
+    gate_miss = _FakeToolUseFailedError("play")
     if kogane._is_truncated_tool_call(gate_miss):
         failures.append("valid-JSON gate-miss must not read as truncated")
 
@@ -11976,9 +12057,9 @@ def test_queue_per_turn_cap_across_calls(kogane):
     args2_json = json.dumps({"query": "burna boy", "action": "queue", "count": 4})
     args3_json = json.dumps({"query": "wizkid", "action": "queue", "count": 1})
     round1 = [
-        toolcall_chunk(_FakeToolCallDelta(0, id="call_1", name="play_music", arguments=args1_json)),
-        toolcall_chunk(_FakeToolCallDelta(1, id="call_2", name="play_music", arguments=args2_json)),
-        toolcall_chunk(_FakeToolCallDelta(2, id="call_3", name="play_music", arguments=args3_json)),
+        toolcall_chunk(_FakeToolCallDelta(0, id="call_1", name="play", arguments=args1_json)),
+        toolcall_chunk(_FakeToolCallDelta(1, id="call_2", name="play", arguments=args2_json)),
+        toolcall_chunk(_FakeToolCallDelta(2, id="call_3", name="play", arguments=args3_json)),
         finish_chunk("tool_calls"),
     ]
     round2 = [text_chunk("Queued them up."), finish_chunk("stop")]
@@ -12005,8 +12086,8 @@ def test_music_gate_keywords(kogane):
     for text in ("queue some asake", "play it next", "up next: burna boy",
                  "add this to the queue"):
         names = kogane._match_gated_tool_names(text)
-        if "play_music" not in names:
-            failures.append(f"{text!r} should gate in play_music, got {names}")
+        if "play" not in names:
+            failures.append(f"{text!r} should gate in play, got {names}")
     return (not failures, "; ".join(failures))
 
 
@@ -12442,10 +12523,10 @@ def test_music_intent_called_from_both_paths(kogane):
     if m is None or "parse_music_intent(text)" not in m.group(0):
         failures.append("_dispatch_play_music_fastpath must call parse_music_intent(text)")
 
-    m2 = re.search(r"    elif name == \"play_music\":.*?\n(?=    elif name ==|\Z)",
+    m2 = re.search(r"    elif name == \"play\":.*?\n(?=    elif name ==|\Z)",
                     src, re.DOTALL)
     if m2 is None or "parse_music_intent(user_message)" not in m2.group(0):
-        failures.append("_run_tool's play_music branch must call "
+        failures.append("_run_tool's play branch must call "
                          "parse_music_intent(user_message)")
 
     # Behavioral check on the model path: the model itself picks
@@ -12459,7 +12540,7 @@ def test_music_intent_called_from_both_paths(kogane):
     )
     try:
         kogane._run_tool(
-            "play_music", {"query": "davidos latest album", "kind": "track"},
+            "play", {"query": "davidos latest album", "kind": "track"},
             _noop, _noop, user_message="play davidos latest album")
     finally:
         kogane.tool_play_music = orig_play
@@ -12477,7 +12558,7 @@ def test_music_intent_called_from_both_paths(kogane):
     )
     try:
         kogane._run_tool(
-            "play_music", {"query": "", "kind": "recent"},
+            "play", {"query": "", "kind": "recent"},
             _noop, _noop, user_message="play something")
     finally:
         kogane.tool_play_music = orig_play

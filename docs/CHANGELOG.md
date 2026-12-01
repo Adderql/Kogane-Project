@@ -4,6 +4,20 @@ One line per commit, newest first: `BUILD_TAG` · short hash · what shipped.
 Prepend new entries here on every commit going forward — don't wait for a
 backfill session to catch up again.
 
+- **v10.11** · (this commit) · TOOL COUNT REDUCTION, FIX A: play_music and
+  play_video merged into ONE "play" tool schema. The model never picks
+  Spotify vs YouTube: `_resolve_play_platform` decides in code from the
+  player's own message (`_VIDEO_SIGNAL_RE`), with an optional explicit
+  `platform` arg only for vague follow-ups. Recorded turn names stay
+  play_music/play_video (resolved before dispatch), so the Spotify
+  once-per-turn cap and queue budget still apply to Spotify only and
+  YouTube stays uncapped. "checking Spotify…" pre-status now resolved
+  at the existing single pre-status site (no new emit call). run_tests:
+  fake model calls and gate expectations moved to "play"; new
+  `test_play_merge_routing` covers resolver, dispatch, status and caps.
+  Suite: 72/73, the one failure (G1 RUNBOOK 5.1 own-stored-fact) fails
+  identically on 189bccf, pre-existing and unrelated.
+
 - **v10.10** · `935b423` · COMPOUND HONESTY — BOTH HALVES REPORTED AS
   FAILURES WHEN BOTH SUCCEEDED (repro: "play a burna boy song on my
   spotify and then also open up a kendrick lamar music video on

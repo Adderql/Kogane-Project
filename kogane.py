@@ -131,7 +131,7 @@ from kogane_animation import (
 )
 
 # ── CONFIG ────────────────────────────────────────────────────────────
-BUILD_TAG    = "v10.10 2026-08-13"
+BUILD_TAG    = "v10.11 2026-12-01"
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 HOTKEY       = "ctrl+space"
 HOTKEY_SNIP  = "ctrl+shift+s"
@@ -313,9 +313,10 @@ casual references ("is it friday", "who sings this") from it directly; call \
 get_current_time only when a precise timestamp is needed for scheduling. \
 You have tools. Use them when the player's objective requires action, not \
 conversation. Never claim an action was performed unless the tool result confirms it, \
-and report tool outcomes exactly — play_music can start REAL playback, but only say \
-"Now playing ..." when the tool result says so verbatim; if it instead says a track/search \
-page was opened, say exactly that — nothing is playing until the player clicks. Each turn, only perform \
+and report tool outcomes exactly — play can start REAL playback, but only say \
+"Now playing ..." (or name the actual video title found) when the tool result says so \
+verbatim; if it instead says a track/search page was opened, say exactly that — nothing \
+is playing until the player clicks. Each turn, only perform \
 the player's CURRENT request — never re-run a tool for an objective a previous turn \
 already completed (your prior [Actions performed] notes record what was done). \
 Answer the CURRENT message. Never resume or retry an earlier request unless the \
@@ -328,30 +329,27 @@ call web_answers and cite source names in your reply. When the player says "reme
 ..." or shares durable preferences, call remember_fact; "forget ..." calls \
 forget_fact. media_control does play/pause/skip/volume (via the Spotify Web API when \
 connected, else system media keys) — use it when \
-music is already playing. If a media_control or play_music result tells the player to \
+music is already playing. If a media_control or play result tells the player to \
 say "reconnect spotify", call reconnect_spotify on that explicit request, not before. \
-MUSIC: play_music is the ONLY way to find or start songs, albums, artists, or \
-playlists — NEVER call web_answers or search_web for music, Spotify search inside \
-play_music is the source of truth. Resolve pronouns about music ("her latest album", \
-"his new single", "their discography") from what is currently or recently playing/ \
-mentioned in this conversation before searching — don't ask the player to repeat the \
-artist's name if it's already known from context. Never refuse or hesitate on a play \
-request because something else is already playing — media_control/play_music replace \
+PLAY: play is the ONLY way to find or start songs, albums, artists, playlists, or a \
+specific video — NEVER call web_answers or search_web for music, Spotify/YouTube search \
+inside play is the source of truth. You never choose Spotify vs YouTube yourself — leave \
+platform unset and Kogane picks it from the request's own wording (bare "play X" is \
+audio; "video"/"youtube"/"watch"/"clip" anywhere, or "play X on youtube", is a specific \
+video). Only set platform explicitly to resolve a vague follow-up ("the video"/"that \
+video"/"another one") whose destination isn't stated in THIS message's own words but is \
+clear from what was just discussed or opened this turn — the same way you resolve music \
+pronouns ("her latest album", "his new single", "their discography") from context before \
+searching; don't ask the player to repeat a name already known from context, and never \
+search the literal placeholder words "the video". Never refuse or hesitate on a play \
+request because something else is already playing — media_control/play replace \
 the current playback; just play the requested thing. If a play request is genuinely \
 vague with nothing to infer ("play something", "play an album" with no subject \
-anywhere in context) call play_music with kind='recent' right away — never ask the \
+anywhere in context) call play with kind='recent' right away — never ask the \
 player what to play first, that is a worse experience than just playing something \
-from their own recent listening. play_music executes at most once per turn; if you \
+from their own recent listening. A Spotify play executes at most once per turn; if you \
 already started something this turn, do not call it again — tell the player what \
-changed and let them ask explicitly if they want something different. VIDEO: \
-"video"/"youtube"/"watch"/"clip" anywhere in a play request means play_video, never \
-play_music — play_video finds and opens a SPECIFIC YouTube video (autoplays) and \
-reports its real title; play_music is Spotify AUDIO ONLY and can never satisfy a \
-video request. An explicit platform name always wins over the bare-play default: \
-"play X on youtube" is play_video even though bare "play X" would be play_music. \
-Resolve a vague "the video"/"that video" from what was just discussed or opened \
-this turn, the same way you resolve music pronouns above — never search the \
-literal words "the video". For \
+changed and let them ask explicitly if they want something different. For \
 well-known sites you can construct the URL directly \
 without searching: YouTube channels are youtube.com/@<name>, Twitter/X is x.com/<name>, \
 Instagram is instagram.com/<name>, GitHub is github.com/<user>, subreddits are \
@@ -5639,7 +5637,7 @@ def _run_hard_grounding(player_text: str) -> str | None:
     return reply
 
 _TOOL_NAME_PREFIX_RE = re.compile(
-    r"^\s*(?:web_answers|open_url|create_document|play_music|compose_email)\s*:\s*",
+    r"^\s*(?:web_answers|open_url|create_document|play|compose_email)\s*:\s*",
     re.IGNORECASE)
 
 def strip_tool_name_prefix(text: str) -> str:
@@ -6267,6 +6265,23 @@ def _match_play_video_fastpath(text: str) -> str | None:
     if not query or _is_generic_query(query):
         return None
     return query
+
+# TOOL COUNT REDUCTION ticket, FIX A: the single "play" tool schema never
+# lets the model choose Spotify vs YouTube itself — this is the ONE place
+# that decides, reusing the same _VIDEO_SIGNAL_RE the fast paths above
+# already trust, checked against the player's own ORIGINAL message (never
+# the model's extracted query, which may already have the video/youtube
+# word stripped out of it by the time it reaches the tool call). An
+# explicit platform argument is honoured when the model provides one —
+# an escape hatch for context the regex can't see — but is never
+# required; bare "play X" keeps defaulting to Spotify, same as today.
+def _resolve_play_platform(platform_arg: str, user_message: str) -> str:
+    platform_arg = (platform_arg or "").strip().lower()
+    if platform_arg in ("spotify", "youtube"):
+        return platform_arg
+    if _VIDEO_SIGNAL_RE.search(user_message or ""):
+        return "youtube"
+    return "spotify"
 
 # RETARGET STATE (FIX B item 4): a single last-play-query slot, narrow
 # and deliberately separate from the general PendingIntent system
@@ -7994,19 +8009,17 @@ TOOL_SPECS = [
         "parameters": {"type": "object", "properties": {
             "url": {"type": "string"}}, "required": ["url"]}}},
     {"type": "function", "function": {
-        "name": "play_music",
-        "description": "Search Spotify and start ACTUAL playback on the player's active device (transferring/launching Spotify if needed). Falls back to opening the track/search results if playback control isn't available (no Premium, no device, or Spotify isn't connected yet). Only report playback as started if the tool result explicitly says 'Now playing' or 'Playing more'. kind='track' (default) plays one song; 'album'/'artist'/'playlist' play the whole context (required for 'play her latest album', 'play <artist>'s discography', etc. — never approximate an album request with a single track). For a genuinely vague request with no inferable artist/song ('play something', 'play an album' with no subject in context) — CALL THIS IMMEDIATELY with kind='recent' and an empty query. Do NOT ask the player what to play first; asking is a worse experience than just playing something from their own recent listening, which is exactly what kind='recent' is for. action='play' (default) starts playback immediately — call this AT MOST ONCE per turn, a second play call will be rejected. action='queue' adds track(s) to the CURRENT queue WITHOUT interrupting what's playing — use for 'queue X', 'play X next', 'add X to the queue'; up to 5 queue calls are allowed per turn. count (queue only, default 1, max 5) queues that many of the resolved artist's top tracks when the player asks for several at once ('queue three asake songs' -> query='asake', count=3 — put the plain artist/song name in query, the NUMBER as an integer in count, never spelled out inside query itself). Only report a queue as successful if the tool result explicitly says 'Queued'.",
+        "name": "play",
+        "description": "Play something — a song, artist, album, playlist, or a specific video. You never pick Spotify vs YouTube yourself: Kogane decides that from the request's own wording (a bare 'play X' is audio via Spotify; 'video'/'youtube'/'watch'/'clip' anywhere, or 'X on youtube', routes to a specific YouTube video instead). Only set platform explicitly if you're resolving a vague follow-up ('the video'/'that video'/'another one') whose destination isn't in THIS message's own words but is clear from what was just discussed. Only report playback as started if the tool result explicitly says 'Now playing', 'Playing more', or names the video's real title — a track/search page merely opening is not playback starting; say exactly that instead. kind='track' (default, Spotify only) plays one song; 'album'/'artist'/'playlist' play the whole context (required for 'play her latest album', 'play <artist>'s discography' — never approximate an album request with a single track). For a genuinely vague Spotify-shaped request with no inferable artist/song ('play something', 'play an album' with no subject in context) — CALL THIS IMMEDIATELY with kind='recent' and an empty query; do NOT ask the player what to play first. action='play' (default) starts playback immediately — call this AT MOST ONCE per turn for Spotify, a second one will be rejected; YouTube video calls have no such cap. action='queue' (Spotify only) adds track(s) to the CURRENT queue WITHOUT interrupting what's playing — 'queue X', 'play X next', 'add X to the queue'; up to 5 queue calls per turn. count (queue only, default 1, max 5) queues that many of the resolved artist's top tracks ('queue three asake songs' -> query='asake', count=3 — the NUMBER as an integer in count, never spelled out inside query). Only report a queue as successful if the result explicitly says 'Queued'. Resolve a vague 'the video'/'that video' or music pronoun ('her latest album') from what was just discussed or opened this turn — never search the literal placeholder words.",
         "parameters": {"type": "object", "properties": {
-            "query": {"type": "string", "description": "Song, artist, album, or playlist name. Leave empty when kind='recent'."},
-            "kind": {"type": "string", "enum": ["track", "album", "artist", "playlist", "top_track", "recent"], "default": "track"},
-            "action": {"type": "string", "enum": ["play", "queue"], "default": "play"},
+            "query": {"type": "string", "description": "Song, artist, album, playlist name, or video subject. Leave empty when kind='recent'."},
+            "platform": {"type": "string", "enum": ["", "spotify", "youtube"], "default": "",
+                         "description": "Only set this to resolve a vague follow-up whose destination isn't stated in this message's own words. Leave blank for an ordinary request — Kogane reads the destination from the wording itself."},
+            "kind": {"type": "string", "enum": ["track", "album", "artist", "playlist", "top_track", "recent"], "default": "track",
+                     "description": "Spotify only — ignored for a video request."},
+            "action": {"type": "string", "enum": ["play", "queue"], "default": "play",
+                       "description": "Spotify only — ignored for a video request."},
             "count": {"type": "integer", "description": "Queue only: how many tracks to queue (max 5).", "default": 1}},
-            "required": ["query"]}}},
-    {"type": "function", "function": {
-        "name": "play_video",
-        "description": "Search YouTube and open a SPECIFIC matching video directly (autoplays on load) — separate from play_music, which is Spotify AUDIO only and never plays video. Use when the player names video/YouTube/watch/clip, or wants to watch something rather than just listen ('play a video about X', 'play the youtube video on X', 'watch X', 'play X on youtube'). An explicit platform name always wins: 'play <artist> on youtube' goes here, not play_music. If 'the video'/'that video' is vague, resolve its subject from what was just discussed or opened this turn (the same way play_music resolves music pronouns from context) — never search the literal words 'the video'. Reports the ACTUAL video title found; if nothing specific can be resolved, opens YouTube's own search results and says so — never guesses or claims a video is playing when it isn't.",
-        "parameters": {"type": "object", "properties": {
-            "query": {"type": "string", "description": "What to search for on YouTube — the resolved subject, not filler like 'the video'."}},
             "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "get_current_time",
@@ -8056,7 +8069,7 @@ TOOL_SPECS = [
             "required": ["provider"]}}},
     {"type": "function", "function": {
         "name": "web_answers",
-        "description": "Search the web (DuckDuckGo) and get result snippets to ANSWER a question with cited sources. Use for current events, news, prices, exchange rates, sports scores, or anything time-sensitive or unknown. Returns information to you; does not open a browser. NEVER use this to find songs, albums, artists, or playlists — Spotify search inside play_music is the source of truth for music; call play_music directly instead of searching the web first.",
+        "description": "Search the web (DuckDuckGo) and get result snippets to ANSWER a question with cited sources. Use for current events, news, prices, exchange rates, sports scores, or anything time-sensitive or unknown. Returns information to you; does not open a browser. NEVER use this to find songs, albums, artists, or playlists — Spotify search inside play is the source of truth for music; call play directly instead of searching the web first.",
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string"},
             "freshness": {"type": "string", "enum": ["d", "w", "m", ""],
@@ -8103,7 +8116,7 @@ TOOL_SPECS = [
             "required": ["action"]}}},
     {"type": "function", "function": {
         "name": "reconnect_spotify",
-        "description": "Re-link the player's Spotify account: clears the saved connection and reruns the one-time login. Use only when the player explicitly says 'reconnect spotify', or after a media_control/play_music result told them to say it.",
+        "description": "Re-link the player's Spotify account: clears the saved connection and reruns the one-time login. Use only when the player explicitly says 'reconnect spotify', or after a media_control/play result told them to say it.",
         "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
         "name": "view_screen",
@@ -8257,12 +8270,15 @@ _TOOL_GATES = (
         # the backstop for whatever this — or any other gate — still misses.
         r"\bby\s+(?-i:[A-Z])[A-Za-z'.-]*\b",
         re.IGNORECASE),
-     ("play_music", "media_control", "reconnect_spotify")),
-    # YOUTUBE PLAY-VIDEO ticket, FIX B: attaches play_video's schema
-    # whenever the message names video/YouTube/watch/clip, independent
-    # of whether "play" itself is present (e.g. "watch a video about X").
+     ("play", "media_control", "reconnect_spotify")),
+    # YOUTUBE PLAY-VIDEO ticket, FIX B: attaches play's schema whenever the
+    # message names video/YouTube/watch/clip, independent of whether
+    # "play" itself is present (e.g. "watch a video about X"). Same
+    # single "play" tool as the music gate above — TOOL COUNT REDUCTION
+    # ticket, FIX A merged play_music/play_video into one schema; both
+    # gates attaching the same name is fine, _select_tool_specs dedupes.
     (re.compile(r"\b(?:video|videos|youtube|watch|clip|clips)\b", re.IGNORECASE),
-     ("play_video",)),
+     ("play",)),
     (re.compile(r"\b(?:remin[a-z]{0,4}|timer|alert)\b|"
                 r"\bin\s+\d+\s*(?:min(?:ute)?s?|hours?)\b", re.IGNORECASE),
      ("set_reminder",)),
@@ -8891,9 +8907,12 @@ def _process_status_text(text: str) -> str:
 # KoganeWindow._maybe_show_slow_turn_status.
 _SLOW_TURN_STATUS_THRESHOLD_S = 3.5
 
+# "play" is deliberately absent here — its pre-status depends on which
+# platform the request resolves to (see the top of _run_tool, which
+# shows "checking Spotify…" for the Spotify half only, nothing for
+# YouTube, exactly matching pre-merge play_music/play_video behavior).
 _TOOL_PRE_STATUS = {
     "web_answers": "searching the web…",
-    "play_music": "checking Spotify…",
     "reconnect_spotify": "reconnecting Spotify…",
     "send_email": "sending the email…",
     "research": "researching…",
@@ -8910,7 +8929,7 @@ _TOOL_PRE_STATUS = {
 _MUSIC_WEB_SEARCH_RE = re.compile(
     r"\b(?:song|track|album|artist|most\s+popular|top\s+song|play)\b", re.IGNORECASE)
 _MUSIC_WEB_SEARCH_BLOCKED_MSG = (
-    "USE play_music FOR MUSIC — web search is not allowed for finding songs.")
+    "USE play FOR MUSIC — web search is not allowed for finding songs.")
 
 def _blocked_music_web_search(query: str, music_gated: bool) -> str | None:
     if music_gated and _MUSIC_WEB_SEARCH_RE.search(query or ""):
@@ -8938,6 +8957,9 @@ def _run_tool(name: str, args: dict, status_cb, reminder_cb, user_message: str =
               is_compound: bool = False) -> "str | ToolAmbiguous":
     print(f"[Kogane] tool call: {name}({_redact_contact_args(name, args)})", flush=True)
     pre_status = _TOOL_PRE_STATUS.get(name)
+    if name == "play" and _resolve_play_platform(
+            str(args.get("platform", "")), user_message) == "spotify":
+        pre_status = "checking Spotify…"
     if pre_status:
         status_cb(_mark_process(pre_status))
     if name == "open_app":
@@ -8957,40 +8979,49 @@ def _run_tool(name: str, args: dict, status_cb, reminder_cb, user_message: str =
         result = blocked if blocked is not None else tool_search_web(query)
     elif name == "open_url":
         result = tool_open_url(str(args.get("url", "")))
-    elif name == "play_video":
-        video_query = str(args.get("query", ""))
-        _remember_play_query(video_query)
-        result = tool_play_video(video_query)
-    elif name == "play_music":
-        try:
-            queue_count = int(args.get("count", 1) or 1)
-        except (TypeError, ValueError):
-            queue_count = 1
-        action = str(args.get("action", "play") or "play")
-        effective_query = str(args.get("query", ""))
-        effective_kind = str(args.get("kind", "track") or "track")
-        if action == "play":
-            # ONE PARSER, BOTH PATHS (FAST-PATH BYPASSES KIND FORCING
-            # ticket): the model otherwise picks kind purely from the
-            # tool schema's enum with no deterministic check at all —
-            # parse_music_intent is authoritative whenever the player's
-            # own text carries an album/top_track/playlist cue, so
-            # neither path can misclassify those independently anymore.
-            # A query with no such cue keeps the model's OWN query/kind
-            # — vague-reference ("another one"), blank-query, and
-            # kind='recent' handling all depend on what the model itself
-            # decided to send there, and parse_music_intent deliberately
-            # doesn't touch that (see its own docstring).
-            parsed = parse_music_intent(user_message)
-            if parsed["kind"] in ("album", "top_track", "playlist"):
-                effective_query, effective_kind = parsed["query"], parsed["kind"]
-            print(f"[Kogane] music intent: kind={effective_kind} "
-                  f"query={effective_query!r} (path=model)", flush=True)
-        if action == "play":
-            _remember_play_query(effective_query)
-        result = tool_play_music(effective_query, effective_kind, status_cb,
-                                  action, queue_count)
-        _update_music_state(result)
+    elif name == "play":
+        # TOOL COUNT REDUCTION ticket, FIX A: one schema, CODE decides the
+        # destination — never the model (see _resolve_play_platform's own
+        # note). Everything past this point is the ORIGINAL play_music/
+        # play_video bodies, untouched, just reached through one branch
+        # instead of two; the internal python functions and their bug-
+        # fixed behavior (device polling, verify-now-playing, queue caps,
+        # vague-reference resolution, etc.) are not modified by the merge.
+        _play_platform = _resolve_play_platform(str(args.get("platform", "")), user_message)
+        if _play_platform == "youtube":
+            video_query = str(args.get("query", ""))
+            _remember_play_query(video_query)
+            result = tool_play_video(video_query)
+        else:
+            try:
+                queue_count = int(args.get("count", 1) or 1)
+            except (TypeError, ValueError):
+                queue_count = 1
+            action = str(args.get("action", "play") or "play")
+            effective_query = str(args.get("query", ""))
+            effective_kind = str(args.get("kind", "track") or "track")
+            if action == "play":
+                # ONE PARSER, BOTH PATHS (FAST-PATH BYPASSES KIND FORCING
+                # ticket): the model otherwise picks kind purely from the
+                # tool schema's enum with no deterministic check at all —
+                # parse_music_intent is authoritative whenever the player's
+                # own text carries an album/top_track/playlist cue, so
+                # neither path can misclassify those independently anymore.
+                # A query with no such cue keeps the model's OWN query/kind
+                # — vague-reference ("another one"), blank-query, and
+                # kind='recent' handling all depend on what the model itself
+                # decided to send there, and parse_music_intent deliberately
+                # doesn't touch that (see its own docstring).
+                parsed = parse_music_intent(user_message)
+                if parsed["kind"] in ("album", "top_track", "playlist"):
+                    effective_query, effective_kind = parsed["query"], parsed["kind"]
+                print(f"[Kogane] music intent: kind={effective_kind} "
+                      f"query={effective_query!r} (path=model)", flush=True)
+            if action == "play":
+                _remember_play_query(effective_query)
+            result = tool_play_music(effective_query, effective_kind, status_cb,
+                                      action, queue_count)
+            _update_music_state(result)
     elif name == "get_current_time":
         result = tool_get_current_time()
     elif name == "web_answers":
@@ -9748,8 +9779,19 @@ _rt_awaiting_identify_name: bool = False
 # view_screen, clipboard, remember_fact, multi-tool turns, failures/
 # fallbacks) still needs the follow-up call for synthesis or honest
 # failure wording.
-ACTION_TOOLS = {"play_music", "media_control", "set_reminder", "open_app",
-                 "open_url", "create_calendar_event", "start_call", "play_video"}
+# TOOL COUNT REDUCTION ticket, FIX A: "play" (the merged schema/dispatch
+# name), "play_music" and "play_video" (the resolved-platform bookkeeping
+# names recorded in turn_tool_calls, see resolved_name in the round loop)
+# ALL need to be members here — two different consumers of this set key
+# on two different name spaces: the status-line suppression inside
+# _run_tool tests its own dispatch-level `name` param ("play"), while
+# every consumer that walks turn_tool_calls (_progress_honesty_summary,
+# the compound unverified-step check, the short-circuit check) tests the
+# RECORDED name ("play_music"/"play_video"). Three entries where there
+# used to be two, not a straight swap.
+ACTION_TOOLS = {"play", "play_music", "play_video", "media_control",
+                 "set_reminder", "open_app", "open_url",
+                 "create_calendar_event", "start_call"}
 
 # TYPED OUTCOMES (COMPOUND HONESTY ticket, FIX A): three states, never
 # inferred by matching arbitrary words in a result string. Every
@@ -11303,6 +11345,23 @@ interrupt, not merely hiding the UI."""
                     args = json.loads(tc.function.arguments or "{}")
                 except json.JSONDecodeError:
                     args = {}
+                # TOOL COUNT REDUCTION ticket, FIX A: computed ONCE per call,
+                # BEFORE dispatch, with the exact same pure resolver
+                # _run_tool's "play" branch uses internally — so the
+                # pre-dispatch gates below (queue cap, the Spotify-only
+                # played_this_turn hard cap) and the post-dispatch
+                # bookkeeping (turn_tool_calls / _action_identity_key) can
+                # never disagree about which platform this call is. PRE-
+                # CHECK finding: play_video was ALWAYS uncapped, on purpose
+                # — merging the two tool names into one schema must not let
+                # a YouTube call start inheriting Spotify's once-per-turn
+                # cap, so every check below keys on resolved_name, never
+                # the literal (now-shared) tc.function.name.
+                resolved_name = tc.function.name
+                if tc.function.name == "play":
+                    resolved_name = ("play_video" if _resolve_play_platform(
+                                          str(args.get("platform", "")), user_visible) == "youtube"
+                                      else "play_music")
                 key = (tc.function.name,
                        json.dumps(args, sort_keys=True))
                 if tc.function.name == "search_web" and search_web_used:
@@ -11313,7 +11372,7 @@ interrupt, not merely hiding the UI."""
                     print(f"[Kogane] search_web capped — already used this turn", flush=True)
                     result = ("search_web already used this turn. Use web_answers "
                               "to find the URL, then open_url.")
-                elif (tc.function.name == "play_music"
+                elif (resolved_name == "play_music"
                       and str(args.get("action", "play") or "play") == "queue"):
                     # QUEUE SUPPORT: a separate per-turn budget from the
                     # play-once cap below — up to _QUEUE_POST_CAP queue
@@ -11334,7 +11393,7 @@ interrupt, not merely hiding the UI."""
                             requested_count = 1
                         call_args = dict(args)
                         call_args["count"] = min(max(1, requested_count), remaining)
-                        music_gated = any(t["function"]["name"] == "play_music" for t in tools)
+                        music_gated = any(t["function"]["name"] == "play" for t in tools)
                         _LAST_TURN_FACTS["turn_type"] = "tool"
                         raw_result = _run_tool(tc.function.name, call_args, status_cb,
                                                 reminder_cb, user_visible, files_out=files_out,
@@ -11365,10 +11424,10 @@ interrupt, not merely hiding the UI."""
                         # track. call_args_list still gets an entry, kept
                         # index-aligned with turn_tool_calls, so a LATER
                         # dedup-recorded call's index math stays correct.
-                        turn_tool_calls.append((tc.function.name, raw_result))
+                        turn_tool_calls.append((resolved_name, raw_result))
                         call_args_list.append(call_args)
                         queue_posts_this_turn += _extract_queued_count(raw_result)
-                elif tc.function.name == "play_music" and played_this_turn is not None:
+                elif resolved_name == "play_music" and played_this_turn is not None:
                     # HARD CAP (B3): a second play_music call this turn — even
                     # with different arguments, which the generic key-based
                     # dedupe below wouldn't catch — must never fire another
@@ -11392,7 +11451,7 @@ interrupt, not merely hiding the UI."""
                     # below; every OTHER surface (status line, actions log,
                     # the model's own tool-role message) only ever sees the
                     # stripped, human-readable text via _strip_ok.
-                    music_gated = any(t["function"]["name"] == "play_music" for t in tools)
+                    music_gated = any(t["function"]["name"] == "play" for t in tools)
                     _LAST_TURN_FACTS["turn_type"] = "tool"
                     raw_result = _run_tool(tc.function.name, args, status_cb, reminder_cb,
                                             user_visible, files_out=files_out,
@@ -11433,11 +11492,11 @@ interrupt, not merely hiding the UI."""
                         # entry instead of leaving a stale failure alongside
                         # the later success.
                         _record_turn_tool_call(turn_tool_calls, call_args_list,
-                                                _action_dedup_index, tc.function.name,
+                                                _action_dedup_index, resolved_name,
                                                 raw_result, args)
                     if tc.function.name == "search_web":
                         search_web_used = True
-                    if tc.function.name == "play_music":
+                    if resolved_name == "play_music":
                         played_this_turn = _extract_played_name(
                             str(args.get("query", "")), result)
                 msgs.append({"role": "tool", "tool_call_id": tc.id,
