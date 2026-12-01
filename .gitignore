@@ -48,3 +48,6 @@ config.py
 main.py
 selector.py
 test 1.py
+
+Microsoft.Services.Store.winmd
+demo.mp4
