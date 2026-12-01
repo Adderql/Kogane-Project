@@ -5619,6 +5619,22 @@ def test_play_merge_routing(kogane):
                             ("bogus", "play asake", "spotify")):
         if r(plat, msg) != want:
             failures.append(f"_resolve_play_platform({plat!r}, {msg!r}) != {want!r}")
+    # Compound turn: the video signal belongs to ONE clause only.
+    compound = ("play a burna boy song on my spotify and then also open up "
+                "a kendrick lamar music video on youtube")
+    if r("", compound, "burna boy") != "spotify":
+        failures.append("compound: the Spotify clause must not inherit the video signal")
+    if r("", compound, "kendrick lamar") != "youtube":
+        failures.append("compound: the video clause must resolve to youtube")
+    # A music call and a video call for the same subject in one turn stay
+    # two separate turn_tool_calls entries (identity keyed on resolved name).
+    ttc, cal, idx = [], [], {}
+    kogane._record_turn_tool_call(ttc, cal, idx, "play_music",
+                                  f"{kogane._OK_PREFIX}Now playing 'x'.", {"query": "kendrick"})
+    kogane._record_turn_tool_call(ttc, cal, idx, "play_video",
+                                  f"{kogane._OK_PREFIX}Playing 'x' on YouTube.", {"query": "kendrick"})
+    if [n for n, _ in ttc] != ["play_music", "play_video"]:
+        failures.append(f"music+video same query must stay two entries, got {ttc}")
     for gone in ("play_music", "play_video"):
         if gone in kogane.TOOL_SPECS_BY_NAME:
             failures.append(f"{gone} schema must be gone after the merge")
@@ -14014,7 +14030,11 @@ def test_grounding_excludes_own_facts_and_actions(kogane):
             failures.append(f"with no stored fact, expected normal grounding on 'dentist', got {absent!r}")
 
         # Now add the fact and confirm the exclusion fires.
-        kogane.db_add_fact("Dentist appointment on September 3rd")
+        # Date derived from today: a hardcoded "September 3rd" went stale
+        # after that date and got excluded as a past event, failing this
+        # check for reasons unrelated to the exclusion under test.
+        _future = datetime.now() + timedelta(days=30)
+        kogane.db_add_fact(f"Dentist appointment on {_future:%B} {_future.day}")
         buf2 = io.StringIO()
         with contextlib.redirect_stdout(buf2):
             present = kogane._classify_factual_entity("when is my dentist appointment")

@@ -6275,11 +6275,30 @@ def _match_play_video_fastpath(text: str) -> str | None:
 # explicit platform argument is honoured when the model provides one —
 # an escape hatch for context the regex can't see — but is never
 # required; bare "play X" keeps defaulting to Spotify, same as today.
-def _resolve_play_platform(platform_arg: str, user_message: str) -> str:
+# COMPOUND TURNS: "play a burna boy song on my spotify and then also open
+# up a kendrick lamar music video on youtube" carries a video signal in
+# the WHOLE message, so a whole-message check would send the Spotify
+# half to YouTube too. With a query, the signal is read from the ONE
+# clause (structural split, _split_compound_clauses) whose words overlap
+# that query most. No clause overlaps, or a tie: fall back to the whole
+# message, exactly the pre-split behavior (rule 12).
+def _play_clause_for_query(user_message: str, query: str) -> str:
+    clauses = _split_compound_clauses(user_message or "")
+    q_words = {w for w in re.findall(r"\w+", (query or "").lower()) if len(w) >= 3}
+    if len(clauses) < 2 or not q_words:
+        return user_message or ""
+    scored = sorted(((len(q_words & set(re.findall(r"\w+", c.lower()))), c)
+                     for c in clauses), key=lambda t: t[0], reverse=True)
+    if scored[0][0] == 0 or scored[0][0] == scored[1][0]:
+        return user_message or ""
+    return scored[0][1]
+
+def _resolve_play_platform(platform_arg: str, user_message: str,
+                           query: str = "") -> str:
     platform_arg = (platform_arg or "").strip().lower()
     if platform_arg in ("spotify", "youtube"):
         return platform_arg
-    if _VIDEO_SIGNAL_RE.search(user_message or ""):
+    if _VIDEO_SIGNAL_RE.search(_play_clause_for_query(user_message, query)):
         return "youtube"
     return "spotify"
 
@@ -8958,7 +8977,8 @@ def _run_tool(name: str, args: dict, status_cb, reminder_cb, user_message: str =
     print(f"[Kogane] tool call: {name}({_redact_contact_args(name, args)})", flush=True)
     pre_status = _TOOL_PRE_STATUS.get(name)
     if name == "play" and _resolve_play_platform(
-            str(args.get("platform", "")), user_message) == "spotify":
+            str(args.get("platform", "")), user_message,
+            str(args.get("query", ""))) == "spotify":
         pre_status = "checking Spotify…"
     if pre_status:
         status_cb(_mark_process(pre_status))
@@ -8987,7 +9007,8 @@ def _run_tool(name: str, args: dict, status_cb, reminder_cb, user_message: str =
         # instead of two; the internal python functions and their bug-
         # fixed behavior (device polling, verify-now-playing, queue caps,
         # vague-reference resolution, etc.) are not modified by the merge.
-        _play_platform = _resolve_play_platform(str(args.get("platform", "")), user_message)
+        _play_platform = _resolve_play_platform(str(args.get("platform", "")), user_message,
+                                                str(args.get("query", "")))
         if _play_platform == "youtube":
             video_query = str(args.get("query", ""))
             _remember_play_query(video_query)
@@ -11360,7 +11381,8 @@ interrupt, not merely hiding the UI."""
                 resolved_name = tc.function.name
                 if tc.function.name == "play":
                     resolved_name = ("play_video" if _resolve_play_platform(
-                                          str(args.get("platform", "")), user_visible) == "youtube"
+                                          str(args.get("platform", "")), user_visible,
+                                          str(args.get("query", ""))) == "youtube"
                                       else "play_music")
                 key = (tc.function.name,
                        json.dumps(args, sort_keys=True))

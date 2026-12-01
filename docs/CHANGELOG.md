@@ -15,8 +15,15 @@ backfill session to catch up again.
   at the existing single pre-status site (no new emit call). run_tests:
   fake model calls and gate expectations moved to "play"; new
   `test_play_merge_routing` covers resolver, dispatch, status and caps.
-  Suite: 72/73, the one failure (G1 RUNBOOK 5.1 own-stored-fact) fails
-  identically on 189bccf, pre-existing and unrelated.
+  Compound fix: the video signal is read from the clause whose words
+  match the call's query (`_play_clause_for_query`, structural split),
+  so "burna boy on my spotify and a kendrick video on youtube" no
+  longer sends the Spotify half to YouTube; no match or a tie falls back
+  to the whole message. Music + video calls for one subject stay two
+  turn_tool_calls entries (identity keyed on resolved name, tested).
+  G1 RUNBOOK 5.1 test fixture used a hardcoded "September 3rd" that went
+  stale (also failed on 189bccf); now dated today + 30 days.
+  Suite: PASS 73/73.
 
 - **v10.10** · `935b423` · COMPOUND HONESTY — BOTH HALVES REPORTED AS
   FAILURES WHEN BOTH SUCCEEDED (repro: "play a burna boy song on my
