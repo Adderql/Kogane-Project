@@ -1,6 +1,17 @@
 Before proposing or implementing any work, read docs/CHANGELOG.md and
 docs/pending_queue.md. Never re-implement something already listed there.
 
+## Token discipline
+- Never read kogane.py whole. Search for the function first, then read
+  only that section.
+- Read only the top 30 lines of docs/CHANGELOG.md.
+- During work, run only the tests for what you changed. Run the full
+  suite once at the end. Report failures only, not passing output.
+- New features go in their own module, not kogane.py. kogane.py only
+  gets the wiring.
+- Tickets live in docs/tickets/. When told "run docs/tickets/X.md",
+  read that file and do only that ticket.
+
 # KOGANE — PROJECT BRIEF (auto-loaded)
 
 kogane.py is a working, tested build; see docs/CHANGELOG.md for the
